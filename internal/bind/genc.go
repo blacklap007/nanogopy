@@ -39,12 +39,7 @@ func (g *goGen) generateC(fields map[*Field]fieldThunks) string {
 		}
 		return fmt.Sprintf("&ngp_t[%d]", t.ID)
 	}
-	mods := []*Pkg{nil}
-	if len(m.Pkgs) == 1 {
-		mods[0] = m.Pkgs[0]
-	} else {
-		mods = append(mods, m.Pkgs...)
-	}
+	mods := append([]*Pkg{m.Root}, m.submodules()...)
 
 	var stars []string
 	for i, x := range mods {

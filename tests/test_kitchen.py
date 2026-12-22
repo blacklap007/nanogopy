@@ -17,8 +17,8 @@ import types
 import unittest
 import weakref
 
-import kitchen as top
-from kitchen import feed, kitchen as k, shapes
+import kitchen as k
+from kitchen import feed, shapes
 
 DAY = dt.timedelta(days=1)
 
@@ -71,7 +71,7 @@ class Scalars(unittest.TestCase):
         self.assertIs(k.next_color(1), k.Color.BLUE)
         self.assertEqual(k.next_color(41), 42)
         self.assertIs(k.flip("low"), k.Level.HIGH)
-        self.assertEqual(k.Color.__module__, "kitchen.kitchen")
+        self.assertEqual(k.Color.__module__, "kitchen")
 
     def test_defaults_and_varargs(self):
         self.assertEqual(k.join(["a", "b"]), "a, ba, b")
@@ -89,7 +89,7 @@ class Scalars(unittest.TestCase):
     def test_introspection(self):
         self.assertEqual(str(inspect.signature(k.join)), "(parts, sep=', ', times=2)")
         self.assertEqual(str(inspect.signature(k.Point().move)), "(dx, dy)")
-        self.assertEqual(k.join.__module__, "kitchen.kitchen")
+        self.assertEqual(k.join.__module__, "kitchen")
         self.assertIn("Point is a plain value", k.Point.__doc__)
         self.assertIn("optional", k.Point.label.__doc__)
         self.assertIn("Go function add", repr(k.add))
@@ -98,10 +98,10 @@ class Scalars(unittest.TestCase):
 class StarImport(unittest.TestCase):
     def test_builtins_are_not_hidden(self):
         ns = {}
-        exec("from kitchen.kitchen import *", ns)
+        exec("from kitchen import *", ns)
         self.assertNotIn("str", ns)
         self.assertNotIn("range", ns)
-        now = sys.modules["kitchen.kitchen"]  # another test imports the module again
+        now = sys.modules["kitchen"]  # another test imports the module again
         for n in now.__all__:
             self.assertIs(ns[n], getattr(now, n))
         self.assertTrue(callable(k.str))
@@ -109,7 +109,6 @@ class StarImport(unittest.TestCase):
 
     def test_only_if_needed(self):
         self.assertFalse(hasattr(shapes, "__all__"))
-        self.assertFalse(hasattr(top, "__all__"))
 
 
 class Containers(unittest.TestCase):
@@ -310,19 +309,19 @@ class Errors(unittest.TestCase):
         self.assertEqual(k.find(True), "found")
         with self.assertRaisesRegex(k.ErrNotFound, "looking: not found") as c:
             k.find(False)
-        self.assertIsInstance(c.exception, top.GoError)
+        self.assertIsInstance(c.exception, k.GoError)
         self.assertIsInstance(c.exception, RuntimeError)
         self.assertIsNone(k.fail(""))
-        with self.assertRaisesRegex(top.GoError, "^x{9000}$"):
+        with self.assertRaisesRegex(k.GoError, "^x{9000}$"):
             k.fail("x" * 9000)
 
     def test_panics(self):
-        with self.assertRaisesRegex(top.GoPanic, "boom") as c:
+        with self.assertRaisesRegex(k.GoPanic, "boom") as c:
             k.Node(1).panic()
         self.assertIn("kitchen.(*Node).Panic", c.exception.stack)
-        with self.assertRaisesRegex(top.GoPanic, "nil pointer"):
+        with self.assertRaisesRegex(k.GoPanic, "nil pointer"):
             k.Node(1).nil_deref()
-        with self.assertRaisesRegex(top.GoPanic, "ctx <nil>"):
+        with self.assertRaisesRegex(k.GoPanic, "ctx <nil>"):
             k.goexit_panic()
 
 
@@ -341,14 +340,14 @@ class ErrorTranslation(unittest.TestCase):
             (k.ErrNotFound("x"), ["not found"]), (Mine(), ["not found"]), (k.ErrNotFound, ["not found"]),
             (FileNotFoundError(2, "x"), ["not exist"]), (FileExistsError(), ["exist"]),
             (PermissionError(), ["permission"]), (TimeoutError(), ["context", "deadline"]),
-            (KeyError("x"), []), (top.GoError("not found"), []), (OSError(), []),
+            (KeyError("x"), []), (k.GoError("not found"), []), (OSError(), []),
         ):
             with self.subTest(exc=exc):
                 self.assertEqual(k.classify(self.thrower(exc)), want)
         self.assertEqual(k.classify(lambda: None), [])
 
     def test_decorator(self):
-        translate = top.go_errors({KeyError: k.ErrNotFound, (ValueError, TypeError): TimeoutError, Exception: PermissionError})
+        translate = k.go_errors({KeyError: k.ErrNotFound, (ValueError, TypeError): TimeoutError, Exception: PermissionError})
 
         @translate
         def lookup(d: dict, key="a") -> int:
@@ -380,7 +379,7 @@ class ErrorTranslation(unittest.TestCase):
         class Store:
             data = {"a": 1}
 
-            @top.go_errors({KeyError: k.ErrNotFound})
+            @k.go_errors({KeyError: k.ErrNotFound})
             def get(self):
                 return self.data["b"]
 
@@ -389,7 +388,7 @@ class ErrorTranslation(unittest.TestCase):
     def test_decorator_checks_arguments(self):
         for bad in ({KeyError: ValueError}, {KeyError: k.ErrNotFound()}, {"KeyError": k.ErrNotFound}, {(KeyError, 1): k.ErrNotFound}):
             with self.assertRaisesRegex(TypeError, "go_errors"):
-                top.go_errors(bad)
+                k.go_errors(bad)
 
         def gen():
             yield
@@ -399,7 +398,7 @@ class ErrorTranslation(unittest.TestCase):
 
         for f in (gen, agen):
             with self.assertRaisesRegex(TypeError, "not supported"):
-                top.go_errors({KeyError: k.ErrNotFound})(f)
+                k.go_errors({KeyError: k.ErrNotFound})(f)
 
     def test_details(self):
         exc = json.JSONDecodeError("bad: text", "doc", 0)
@@ -439,7 +438,7 @@ class Callbacks(unittest.TestCase):
             k.try_(lambda p: "no")
         with self.assertRaises(TypeError):
             k.apply(3, 1)
-        with self.assertRaisesRegex(top.GoPanic, "nil pointer"):
+        with self.assertRaisesRegex(k.GoPanic, "nil pointer"):
             k.apply(None, 1)
 
     def test_other_threads(self):
@@ -455,7 +454,7 @@ class Blocking(unittest.TestCase):
         self.assertEqual((next(it), next(it, None), next(it, None)), (0, None, None))
         it = k.panic_seq()
         next(it)
-        with self.assertRaisesRegex(top.GoPanic, "seq"):
+        with self.assertRaisesRegex(k.GoPanic, "seq"):
             next(it)
         self.assertIsNone(next(it, None))
         next(k.count(10**9))  # abandoned iterator
@@ -507,14 +506,14 @@ class Runtime(unittest.TestCase):
         Go keeps callables and callback exceptions until its own GC runs, and
         hands the references back on the next call.
         """
-        low, stable = top._nanogopy_live(), 0
+        low, stable = k._nanogopy_live(), 0
         while stable < 10:
             k.collect()
             gc.collect()
             time.sleep(0.005)
-            now = top._nanogopy_live()
+            now = k._nanogopy_live()
             low, stable = (now, 0) if now < low else (low, stable + 1)
-        return top._nanogopy_live()
+        return k._nanogopy_live()
 
     def test_no_leaks(self):
         base = self.settled()
@@ -581,7 +580,7 @@ class Runtime(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "fork") and "FAST_ONLY" not in os.environ, "needs fork")
     def test_fork(self):
         code = (
-            "import os, warnings; warnings.simplefilter('ignore'); from kitchen import kitchen as k\n"
+            "import os, warnings; warnings.simplefilter('ignore'); import kitchen as k\n"
             "p = k.Point()\npid = os.fork()\n"
             "if pid == 0:\n"
             "    del p\n"
@@ -593,12 +592,12 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.python(code), 42)
 
     def test_exit(self):
-        code = "from kitchen import kitchen as k; n = k.Node(1); n.hook = print; it = k.count(9); next(it); f = k.adder(1)"
+        code = "import kitchen as k; n = k.Node(1); n.hook = print; it = k.count(9); next(it); f = k.adder(1)"
         self.assertEqual(self.python(code), 0)
 
     def test_exit_with_goroutines(self):
         """Goroutines keep calling Python while the interpreter shuts down."""
-        code = "from kitchen import kitchen as k; import time; k.hammer(lambda n: n, print); time.sleep(0.05)"
+        code = "import kitchen as k; import time; k.hammer(lambda n: n, print); time.sleep(0.05)"
         run = lambda: subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(3):
             for p in [run() for _ in range(4)]:
@@ -612,8 +611,8 @@ class Runtime(unittest.TestCase):
         mod = sys.modules.pop("kitchen")
         try:
             import kitchen
-            self.assertEqual(kitchen.kitchen.add(1, 2), 3)
-            self.assertIs(kitchen.kitchen.Point, k.Point)
+            self.assertEqual(kitchen.add(1, 2), 3)
+            self.assertIs(kitchen.Point, k.Point)
         finally:
             sys.modules["kitchen"] = mod
 
@@ -690,7 +689,7 @@ class PyObjects(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "cannot convert Thing"):
             k.value(Thing())
         for f in (lambda: k.as_int("x"), lambda: k.as_int(None), lambda: k.attr(None, "x"), lambda: k.call_with_chan(print)):
-            self.assertRaises(top.GoError, f)
+            self.assertRaises(k.GoError, f)
         with self.assertRaisesRegex(TypeError, "released"):
             k.released(Thing())
         with self.assertRaisesRegex(TypeError, "weak reference"):
@@ -821,7 +820,7 @@ class Feed(unittest.TestCase):
     def test_queue_block(self):
         f, got = feed.Feed(), []
         with f.watch(lambda sym, price: got.append(price), 1, "block") as sub:
-            self.assertIsInstance(sub, top.GoSubscription)
+            self.assertIsInstance(sub, k.GoSubscription)
             for i in range(300):
                 f.publish("A", i)
             self.assertTrue(wait_for(lambda: len(got) == 300))
@@ -865,14 +864,14 @@ class Feed(unittest.TestCase):
                 f.watch(*args)
         with self.assertRaises(TypeError):
             f.watch(print, full=1)
-        with self.assertRaises(top.GoError):
+        with self.assertRaises(k.GoError):
             f.watch(None)
         sub = f.watch(print, 10**15)
         with self.assertRaises(AttributeError):
             sub.dropped = 1
         with self.assertRaises(TypeError):
-            top.GoSubscription().close()
-        self.assertIn("lost", top.GoSubscription.dropped.__doc__)
+            k.GoSubscription().close()
+        self.assertIn("lost", k.GoSubscription.dropped.__doc__)
         self.assertEqual(str(inspect.signature(feed.Feed.watch)), "(self, /, cb, size=256, full='drop_oldest')")
 
     def test_queue_from_callback(self):
@@ -1105,7 +1104,7 @@ class Cycles(unittest.TestCase):
         for _ in range(30_000):
             t = Thing()
             t.refs.append(k.Box(obj=t))
-        self.assertLess(top._nanogopy_live(), 25_000)
+        self.assertLess(k._nanogopy_live(), 25_000)
         del t
 
 

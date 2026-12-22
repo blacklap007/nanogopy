@@ -21,7 +21,7 @@ import (
 )
 
 type Options struct {
-	Name     string // Python module name; default: name of the first package
+	Name     string // Python module name; default: name of the //py:root package or the first one
 	GoNames  bool   // keep Go spelling instead of snake_case
 	Dir      string
 	Env      []string
@@ -37,6 +37,7 @@ type Module struct {
 	Name     string
 	RootDir  string // directory of the main Go module
 	Pkgs     []*Pkg
+	Root     *Pkg // its names are in the top-level module; nil if all packages are submodules
 	Classes  []*Class
 	Enums    []*Enum
 	Errors   []*ErrVar
@@ -66,7 +67,8 @@ type Pkg struct {
 	Types  *types.Package
 	PyName string
 	Doc    string
-	Index  int
+	Index  int               // of the Python module; 0 is the top level
+	dir    map[string]string // directives above the package clause
 	names  map[string]string // Python name -> Go name, to detect clashes
 }
 
@@ -199,18 +201,29 @@ func Load(opts Options) (*Module, error) {
 			m.RootDir, m.mainPath = p.Module.Dir, p.Module.Path
 		}
 		m.UsesPy = m.UsesPy || p.Imports[pyPath] != nil || importsPy(p.Types, map[*types.Package]bool{})
-		pk := &Pkg{Types: p.Types, PyName: safe(p.Name), Index: len(m.Pkgs), names: reservedNames()}
+		pk := &Pkg{Types: p.Types, PyName: safe(p.Name), dir: map[string]string{}, names: reservedNames()}
 		m.bound[p.Types] = pk
 		m.Pkgs = append(m.Pkgs, pk)
 		for _, f := range p.Syntax {
 			if f.Doc != nil && pk.Doc == "" {
 				pk.Doc = strings.TrimSpace(f.Doc.Text())
 			}
+			for _, g := range f.Comments {
+				if g.Pos() < f.Package {
+					maps.Copy(pk.dir, directives(g))
+				}
+			}
 			m.collectDocs(f)
 		}
 	}
 	if m.Name == "" {
 		m.Name = m.Pkgs[0].PyName
+		for _, p := range m.Pkgs {
+			if _, ok := p.dir["root"]; ok {
+				m.Name = p.PyName
+				break
+			}
+		}
 	}
 	if !isPyIdent(m.Name) || !isASCII(m.Name) {
 		return nil, fmt.Errorf("%q is not a usable module name", m.Name)
@@ -219,22 +232,68 @@ func Load(opts Options) (*Module, error) {
 		return nil, fmt.Errorf("the module cannot be named %s, because Python's standard library has a module of that name; "+
 			"choose another name with -name", m.Name)
 	}
-	if len(m.Pkgs) > 1 { // submodules follow the top-level module
-		seen := map[string]bool{}
-		for _, p := range m.Pkgs {
-			if seen[p.PyName] {
-				return nil, fmt.Errorf("two packages are named %s", p.PyName)
-			}
-			if p.PyName == "go_errors" {
-				return nil, errors.New("a package cannot be named go_errors; nanogopy uses this name")
-			}
-			seen[p.PyName] = true
-			p.Index++
-		}
+	if err := m.placePackages(); err != nil {
+		return nil, err
 	}
 	m.collectTypes()
 	m.collectMembers()
 	return m, nil
+}
+
+// placePackages decides which package, if any, is the top-level module, and
+// makes the others submodules.
+func (m *Module) placePackages() error {
+	var named []*Pkg // candidates because of their name
+	for _, p := range m.Pkgs {
+		for _, key := range slices.Sorted(maps.Keys(p.dir)) {
+			if key != "root" && key != "no-root" {
+				return fmt.Errorf("package %s: //py:%s cannot be used on a package", p.Types.Path(), key)
+			}
+			if p.dir[key] != "" {
+				return fmt.Errorf("package %s: //py:%s takes no value", p.Types.Path(), key)
+			}
+		}
+		_, root := p.dir["root"]
+		_, noRoot := p.dir["no-root"]
+		switch {
+		case root && noRoot:
+			return fmt.Errorf("package %s has both //py:root and //py:no-root", p.Types.Path())
+		case root && m.Root != nil:
+			return fmt.Errorf("packages %s and %s both have //py:root", m.Root.Types.Path(), p.Types.Path())
+		case root:
+			m.Root = p
+		case !noRoot && p.PyName == m.Name:
+			named = append(named, p)
+		}
+	}
+	if len(m.Pkgs) == 1 {
+		m.Root = m.Pkgs[0] // there is nothing to separate it from
+	} else if m.Root == nil && len(named) == 1 {
+		m.Root = named[0]
+	}
+	seen := map[string]bool{}
+	for _, p := range m.submodules() {
+		if seen[p.PyName] {
+			return fmt.Errorf("two packages are named %s; //py:root can put one of them in the top-level module", p.PyName)
+		}
+		if _, ok := reservedNames()[p.PyName]; ok {
+			return fmt.Errorf("a package cannot be named %s; nanogopy uses this name", p.PyName)
+		}
+		seen[p.PyName] = true
+		p.Index = len(seen)
+		if m.Root != nil {
+			m.Root.names[p.PyName] = subPrefix + p.PyName
+		}
+	}
+	return nil
+}
+
+// subPrefix marks names in Pkg.names that belong to a submodule.
+const subPrefix = "the submodule "
+
+// submodules returns the packages that are not the top-level module.
+func (m *Module) submodules() []*Pkg {
+	return slices.DeleteFunc(slices.Clone(m.Pkgs), func(p *Pkg) bool { return p == m.Root })
 }
 
 // noPackages asks the go command why nothing was loaded; package packages
@@ -340,6 +399,10 @@ func (m *Module) claim(names map[string]string, py, goName string) bool {
 		if old == "" {
 			old = "a name reserved by nanogopy"
 		}
+		if strings.HasPrefix(old, subPrefix) {
+			m.skip(m.Root.Types.Name()+"."+goName, "Python name %q is already used by %s; rename the Go name with //py:name", py, old)
+			return false
+		}
 		m.skip(goName, "Python name %q is already used by %s", py, old)
 		return false
 	}
@@ -365,7 +428,7 @@ func (m *Module) exported(p *Pkg) []types.Object {
 }
 
 // starNames returns the names that "from module import *" should give, for
-// package p or, with nil, for a top-level module with submodules. It leaves out
+// package p or, with nil, for a top-level module that is not a package. It leaves out
 // names that would hide a Python builtin. If there are none, it returns nil,
 // since Python's default is right then.
 func (m *Module) starNames(p *Pkg) []string {

@@ -100,12 +100,77 @@ func TestStarNames(t *testing.T) {
 		t.Error("__all__ although nothing is hidden")
 	}
 	m, err := loadFiles(t, map[string]string{"a/x.go": "package a\n\nfunc Map() {}\n", "b/x.go": "package b\n"},
-		Options{Patterns: []string{"./a", "./b"}})
+		Options{Name: "top", Patterns: []string{"./a", "./b"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := m.starNames(m.Pkgs[0]); got == nil || len(got) != 0 {
 		t.Errorf("only a builtin name: %#v", got)
+	}
+}
+
+func TestRoot(t *testing.T) {
+	const root, noRoot = "//py:root\n", "//py:no-root\n"
+	for _, c := range []struct{ a, b, name, module, root, err string }{
+		{"", "", "", "a", "a", ""}, // the first package gives the name
+		{"", "", "b", "b", "b", ""},
+		{"", "", "top", "top", "", ""},
+		{noRoot, "", "", "a", "", ""},
+		{"", root, "", "b", "b", ""},
+		{"", root, "a", "a", "b", ""}, // the directive wins over the name
+		{"// Package a does things.\n//\n" + root, "", "top", "top", "a", ""},
+		{"//py:root\n\n// Package a has a separate directive.\n", "", "top", "top", "a", ""},
+		{root, root, "", "", "", "both have //py:root"},
+		{root + noRoot, "", "", "", "", "has both"},
+		{"//py:root off\n", "", "", "", "", "takes no value"},
+		{"//py:rooot\n", "", "", "", "", "//py:rooot cannot be used on a package"},
+	} {
+		m, err := loadFiles(t, map[string]string{"a/x.go": c.a + "package a\n", "b/x.go": c.b + "package b\n"},
+			Options{Name: c.name, Patterns: []string{"./a", "./b"}})
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("%+v: error %v", c, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%+v: %v", c, err)
+			continue
+		}
+		got := ""
+		if m.Root != nil {
+			got = m.Root.PyName
+		}
+		if m.Name != c.module || got != c.root {
+			t.Errorf("%+v: module %s, root %q", c, m.Name, got)
+		}
+	}
+	// A single package is the module, whatever its name and directives.
+	if m := load(t, noRoot+"package x\n", Options{Name: "top"}); m.Root == nil {
+		t.Error("a single package became a submodule")
+	}
+}
+
+func TestRootNames(t *testing.T) {
+	files := map[string]string{
+		"a/x.go":     "package a\n\nfunc B() {}\nfunc Good() {}\n",
+		"b/x.go":     "package b\n",
+		"sub/a/x.go": "package a\n",
+	}
+	m, err := loadFiles(t, files, Options{Patterns: []string{"./a", "./b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(m.Skipped); got != `[{a.B Python name "b" is already used by the submodule b; rename the Go name with //py:name}]` {
+		t.Errorf("skipped: %s", got)
+	}
+	// Two packages of the same name need a directive.
+	if _, err := loadFiles(t, files, Options{Patterns: []string{"./a", "./sub/a"}}); err == nil || !strings.Contains(err.Error(), "two packages") {
+		t.Errorf("error: %v", err)
+	}
+	files["a/x.go"] = "//py:root\n" + files["a/x.go"]
+	if _, err := loadFiles(t, files, Options{Patterns: []string{"./a", "./sub/a"}}); err != nil {
+		t.Error(err)
 	}
 }
 

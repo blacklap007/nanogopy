@@ -37,7 +37,7 @@ $ nanogopy wheel -version 1.0 -target all ./examples/counter     # every support
 $ nanogopy wheel -version 1.0 -target linux/arm64,windows/amd64 -freethreaded ./examples/counter
 ```
 
-Run `nanogopy` inside your Go module. Several packages can be given; each becomes a submodule.
+Run `nanogopy` inside your Go module. Several packages can be given; see [below](#several-packages-in-one-module).
 A module cannot have the name of a module in Python's standard library, such as `json`; choose another with `-name`.
 Anything that cannot be exposed is listed with the reason; `-strict` turns that into an error.
 
@@ -82,6 +82,29 @@ Comments on the Go side adjust the result:
 //py:hold-gil              // for very short functions that never block
 //py:skip                  // do not expose
 ```
+
+### Several packages in one module
+
+If a package has the name of the module, its functions and types are in the module itself. The others become submodules:
+
+```console
+$ nanogopy build -name shop ./shop ./shop/orders     # shop.open_shop(), shop.orders.place()
+```
+
+Without `-name`, the first package names the module. A directive above the `package` clause changes the choice:
+
+```go
+// Package shop sells things.
+//
+//py:no-root
+package shop
+```
+
+- `//py:root` puts the package at the top level, whatever its name. Only one package can have it, and it also names the module if there is no `-name`.
+- `//py:no-root` keeps the package a submodule, as in `shop.shop.open_shop()`.
+- If no package qualifies, all are submodules.
+- If a name in the top-level package equals that of a submodule, the submodule wins and the name is listed as skipped. Rename it with `//py:name`.
+- A module built from a single package never has submodules, so the directives do not matter there.
 
 ## Callbacks and Python objects in Go
 

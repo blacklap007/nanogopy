@@ -155,6 +155,12 @@ func TestPython(t *testing.T) {
 	run(t, "kitchen", []string{"./examples/kitchen", "./examples/aio"}, "tests/test_async.py")
 }
 
+// TestLayout has a package at the top level under another name, and none there.
+func TestLayout(t *testing.T) {
+	run(t, "layout", []string{"./tests/layout/extra", "./tests/layout/core", "./tests/layout/parts"}, "tests/test_layout.py", "root")
+	run(t, "plain", []string{"./tests/layout/plain", "./tests/layout/extra"}, "tests/test_layout.py", "none")
+}
+
 func TestTorture(t *testing.T) {
 	seconds := os.Getenv("NANOGOPY_TORTURE")
 	if seconds == "" {

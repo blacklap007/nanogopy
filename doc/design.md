@@ -192,7 +192,7 @@ Anything unsupported is **skipped with a printed reason**. `-strict` makes that 
 - `NewT(...)` becomes the constructor `T(...)`. Without one, `T(field=value, ...)` is available.
 - Parameter names work as keywords, variadics become `*args`, and Go doc comments become docstrings.
 - `String()` becomes `__str__`.
-- Several packages can be bound together as submodules sharing one Go runtime.
+- Several packages can be bound together, sharing one Go runtime. The package marked `//py:root`, or else the one with the module's name, is the top-level module; the others are submodules. `//py:no-root` excludes a package from this. A package has only one place, so that `__module__`, pickling and type checkers agree on it.
 
 ### Directives
 
@@ -205,6 +205,8 @@ Anything unsupported is **skipped with a printed reason**. `-strict` makes that 
 //py:async                  // awaited by Python; see async.md
 //py:hold-gil
 //py:skip
+//py:root                   // above the package clause: this package is the top-level module
+//py:no-root                // above the package clause: always a submodule, if there are several packages
 ```
 
 ### Example

@@ -70,7 +70,7 @@ func run(cmd string, args []string) error {
 		out     string
 		targets string
 	)
-	fs.StringVar(&opts.Name, "name", "", "Python module name (default: the Go package name)")
+	fs.StringVar(&opts.Name, "name", "", "Python module name (default: the name of the //py:root package or the first one)")
 	fs.StringVar(&opts.Tags, "tags", "", "comma-separated Go build tags")
 	fs.StringVar(&opts.SDK, "sdk", "", "macOS SDK, for packages using extra Apple frameworks")
 	fs.BoolVar(&opts.Keep, "keep", false, "keep the generated sources")
