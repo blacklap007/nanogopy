@@ -7,7 +7,7 @@ import (
 	"errors"
 	"runtime"
 
-	"nanogopy/py"
+	"github.com/blacklap007/nanogopy/py"
 )
 
 func init() {

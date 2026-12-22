@@ -12,8 +12,8 @@ import (
 	"sync"
 	"syscall"
 
-	"nanogopy/internal/bind"
-	"nanogopy/internal/build"
+	"github.com/blacklap007/nanogopy/internal/bind"
+	"github.com/blacklap007/nanogopy/internal/build"
 )
 
 const usage = `nanogopy builds Python extension modules from Go packages.

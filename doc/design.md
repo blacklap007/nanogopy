@@ -311,4 +311,4 @@ replacement for it, also not in 3.15. This is why the GIL build is the default. 
 | 2 | Oldest Python | 3.12 | 3.11 or older, losing stable-ABI vectorcall and `PyObject_GetTypeData` |
 | 3 | Python names | `snake_case`; `-names go` keeps Go names | Go names by default |
 | 4 | C API access | Looked up at load time | Normal linking: visible to `abi3audit`, needs an import library on Windows |
-| 5 | Project name | `nanogopy` | The Go module path is also just `nanogopy` until the project has a repository URL |
+| 5 | Project name | `nanogopy` | The Go module path is `github.com/blacklap007/nanogopy` |

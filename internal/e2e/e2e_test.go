@@ -25,8 +25,8 @@ import (
 	"sync"
 	"testing"
 
-	"nanogopy/internal/bind"
-	"nanogopy/internal/build"
+	"github.com/blacklap007/nanogopy/internal/bind"
+	"github.com/blacklap007/nanogopy/internal/build"
 )
 
 type built struct {

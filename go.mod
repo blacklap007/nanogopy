@@ -1,4 +1,4 @@
-module nanogopy
+module github.com/blacklap007/nanogopy
 
 go 1.26.0
 

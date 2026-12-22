@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"nanogopy/py"
+	"github.com/blacklap007/nanogopy/py"
 )
 
 // Feed sends made-up prices to its subscribers.

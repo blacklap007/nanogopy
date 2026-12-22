@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"nanogopy/py"
+	"github.com/blacklap007/nanogopy/py"
 )
 
 // ErrEmpty means there was nothing to do.

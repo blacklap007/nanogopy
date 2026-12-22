@@ -36,7 +36,7 @@ const (
 	KObject // *py.Object
 )
 
-const pyPath = "nanogopy/py"
+const pyPath = "github.com/blacklap007/nanogopy/py"
 
 var kindNames = [...]string{"K_BOOL", "K_INT", "K_UINT", "K_FLOAT", "K_COMPLEX", "K_STR", "K_BYTES", "K_SLICE",
 	"K_ARRAY", "K_MAP", "K_CLASS", "K_IFACE", "K_ENUM", "K_FUNC", "K_ITER", "K_TIME", "K_DURATION", "K_ANY", "K_OPT",

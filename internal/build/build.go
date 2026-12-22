@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"nanogopy/internal/bind"
-	"nanogopy/internal/rt"
+	"github.com/blacklap007/nanogopy/internal/bind"
+	"github.com/blacklap007/nanogopy/internal/rt"
 )
 
 type Options struct {

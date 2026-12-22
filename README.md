@@ -87,7 +87,7 @@ func (f *Feed) Subscribe(cb func(symbol string, price float64) error) int
 Give callback types an `error` result. Without one, a Python exception in a goroutine ends the process, and the
 build prints a warning.
 
-To hold any other Python object, use `*py.Object` from the package `nanogopy/py`:
+To hold any other Python object, use `*py.Object` from the package `github.com/blacklap007/nanogopy/py`:
 
 ```go
 func Later(fn *py.Object, d time.Duration) {

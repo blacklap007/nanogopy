@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"nanogopy/py"
+	"github.com/blacklap007/nanogopy/py"
 )
 
 // Cell is a Go object with every kind of reference to Python. Fields are for

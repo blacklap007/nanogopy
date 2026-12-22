@@ -16,10 +16,10 @@ Python, and Go's reference count keeps the Python object alive for Go.
 
 ## 2. `py.Object`: a Python object that Go owns
 
-A new package `nanogopy/py`, without cgo, so packages that use it still build and test as ordinary Go.
+A new package `github.com/blacklap007/nanogopy/py`, without cgo, so packages that use it still build and test as ordinary Go.
 
 ```go
-import "nanogopy/py"
+import "github.com/blacklap007/nanogopy/py"
 
 // Watch calls fn every interval, long after Watch itself has returned.
 func Watch(fn *py.Object, every time.Duration) (stop func()) {

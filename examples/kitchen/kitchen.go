@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"nanogopy/examples/kitchen/shapes"
-	"nanogopy/py"
+	"github.com/blacklap007/nanogopy/examples/kitchen/shapes"
+	"github.com/blacklap007/nanogopy/py"
 )
 
 // ---- constants, enums, errors
