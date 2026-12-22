@@ -60,6 +60,8 @@ func (g *goGen) dec(t *Type, c string) string {
 		return fmt.Sprintf("*(*%s)(%s.handle())", g.typ(t.Go), c)
 	case KAny:
 		return c + ".getAny()"
+	case KObject:
+		return "wrapObj(" + c + ".getRef())"
 	}
 	if t.Kind == KSlice && t.Elem.packed() {
 		return fmt.Sprintf("getNums[%s](%s)", g.typ(t.Go), c)
@@ -147,7 +149,7 @@ func (g *goGen) callbackBody(s *Sig, method, ref string) string {
 	if s.Err {
 		fmt.Fprintf(&b, "if err = k.invoke(%s, %d); err != nil {\nreturn\n}\n", ref, id)
 	} else {
-		fmt.Fprintf(&b, "if e := k.invoke(%s, %d); e != nil {\npanic(e)\n}\n", ref, id)
+		fmt.Fprintf(&b, "if e := k.invoke(%s, %d); e != nil {\nraise(e)\n}\n", ref, id)
 	}
 	for i, r := range s.Results {
 		fmt.Fprintf(&b, "r%d = %s\n", i, g.dec(r, "(&k.call)"))
@@ -201,6 +203,8 @@ func (g *goGen) enc(t *Type, c, v string) string {
 		return f("%s.obj(unsafe.Pointer(&%s))", c, v)
 	case KAny:
 		return f("%s.any(%s)", c, v)
+	case KObject:
+		return f("%s.pyobj(%s)", c, v)
 	case KTuple:
 		panic("tuples are encoded field by field")
 	}
@@ -249,7 +253,7 @@ func (g *goGen) encIface(t *Type) string {
 	var b strings.Builder
 	b.WriteString("switch x := any(v).(type) {\ncase nil:\nc.put(0)\n")
 	if t.Class.Adapter != nil {
-		fmt.Fprintf(&b, "case *%s:\nc.put(2)\nc.put(uint64(uintptr(x.r.obj)))\nc.holder().keep = append(c.box.keep, x)\n", g.adapter(t.Class))
+		fmt.Fprintf(&b, "case *%s:\nc.put(2)\nc.sendRef(x.r)\n", g.adapter(t.Class))
 	}
 	for _, c := range g.m.Classes {
 		if c.Iface != nil || !types.Implements(types.NewPointer(c.Obj.Type()), t.Class.Iface) {

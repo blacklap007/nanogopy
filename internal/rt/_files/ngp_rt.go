@@ -17,7 +17,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
+	"os"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -25,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+	"weak"
 )
 
 func main() {}
@@ -89,13 +92,50 @@ func dropHandle(h uint64) unsafe.Pointer {
 }
 
 //export ngp_release
-func ngp_release(h C.uint64_t) { dropHandle(uint64(h)) }
+func ngp_release(h C.uint64_t) {
+	crossing()
+	dropHandle(uint64(h))
+}
 
 //export ngp_live
 func ngp_live() C.int64_t {
 	handles.mu.Lock()
 	defer handles.mu.Unlock()
 	return C.int64_t(handles.live)
+}
+
+// ----------------------------------------------------------- stall protection
+
+// Go 1.26 and 1.27 have a race between a thread that enters C and one that
+// stops the world for garbage collection: the stop can miss that thread and
+// then waits for it to come back from C. Here that can mean forever, since the
+// thread may be waiting for the GIL while the GIL's holder waits to enter Go.
+// The runtime's monitor thread repairs this, but during a stop it sleeps until
+// the next timer is due, or for a minute. So keep a timer pending while calls
+// go back and forth. An idle module has none.
+var guard struct{ armed, used atomic.Bool }
+
+const guardInterval = 20 * time.Millisecond
+
+// crossing must be called before Go code goes (back) to C, where it may block.
+func crossing() {
+	if !guard.used.Load() {
+		guard.used.Store(true)
+	}
+	if !guard.armed.Load() && guard.armed.CompareAndSwap(false, true) {
+		time.AfterFunc(guardInterval, guardTick)
+	}
+}
+
+func guardTick() {
+	if guard.used.Swap(false) {
+		time.AfterFunc(guardInterval, guardTick)
+		return
+	}
+	guard.armed.Store(false)
+	if guard.used.Load() {
+		crossing() // used in between
+	}
 }
 
 // ------------------------------------------------------------------- dispatch
@@ -116,6 +156,14 @@ type call struct {
 type holdBox struct {
 	pin  runtime.Pinner
 	keep []any
+	refs []*pyRef // acquired by sendRef
+}
+
+func (b *holdBox) release() {
+	b.pin.Unpin()
+	for _, r := range b.refs {
+		r.e.drop()
+	}
 }
 
 func (c *call) holder() *holdBox {
@@ -129,6 +177,7 @@ var callPool = sync.Pool{New: func() any { return new(call) }}
 
 //export ngp_dispatch
 func ngp_dispatch(fn C.int32_t, f *C.ngp_frame) {
+	crossing()
 	c := callPool.Get().(*call)
 	*c = call{
 		p:      unsafe.Pointer(f.in),
@@ -152,7 +201,7 @@ func ngp_dispatch(fn C.int32_t, f *C.ngp_frame) {
 }
 
 //export ngp_unhold
-func ngp_unhold(h C.uint64_t) { (*holdBox)(dropHandle(uint64(h))).pin.Unpin() }
+func ngp_unhold(h C.uint64_t) { (*holdBox)(dropHandle(uint64(h))).release() }
 
 func (c *call) run(fn int) {
 	defer c.recover()
@@ -205,7 +254,7 @@ func (c *call) fail(err error) {
 	var pe *pyError
 	if errors.As(err, &pe) && pe.ref != nil {
 		c.status = C.NGP_PYEXC
-		c.exc = pe.ref.obj
+		c.exc = pe.ref.e.obj
 		c.holder().keep = append(c.box.keep, pe)
 		return
 	}
@@ -340,7 +389,11 @@ const (
 	aComplex
 	aTime
 	aDuration
+	aPy
 )
+
+// pyAny encodes a *py.Object, if the module uses package py.
+var pyAny func(c *call, v any) bool
 
 func (c *call) getAny() any {
 	switch c.u64() {
@@ -433,6 +486,9 @@ func (c *call) any(v any) {
 		c.obj(p)
 		return
 	}
+	if pyAny != nil && pyAny(c, v) {
+		return
+	}
 	r := reflect.ValueOf(v)
 	switch r.Kind() {
 	case reflect.Bool:
@@ -479,13 +535,89 @@ func (c *call) any(v any) {
 // ------------------------------------------------------------ Python callbacks
 
 // pyRef is a reference to a Python object owned by Go. The reference is
-// returned when the garbage collector finds the pyRef unreachable.
-type pyRef struct{ obj unsafe.Pointer }
+// returned when the garbage collector finds the pyRef unreachable, or by an
+// explicit release.
+type pyRef struct {
+	e      *refEntry
+	shadow *node // set only while the cross-heap collector runs
+}
+
+// refEntry is the ownership record of a pyRef. It outlives the pyRef.
+type refEntry struct {
+	obj   unsafe.Pointer
+	ref   weak.Pointer[pyRef]
+	state atomic.Int64 // number of operations in progress, plus closedRef
+}
+
+const closedRef = 1 << 62
+
+// Every reference that has not been given back. No Python code runs while mu
+// is held.
+var refs struct {
+	mu  sync.Mutex
+	all map[*refEntry]struct{}
+}
 
 func newRef(p unsafe.Pointer) *pyRef {
-	r := &pyRef{p}
-	runtime.AddCleanup(r, func(p unsafe.Pointer) { C.ngp_defer_decref(p) }, p)
+	e := &refEntry{obj: p}
+	r := &pyRef{e: e}
+	e.ref = weak.Make(r)
+	refs.mu.Lock()
+	if refs.all == nil {
+		refs.all = map[*refEntry]struct{}{}
+	}
+	refs.all[e] = struct{}{}
+	refs.mu.Unlock()
+	runtime.AddCleanup(r, (*refEntry).release, e)
 	return r
+}
+
+// acquire keeps the Python object valid until drop. It fails after release.
+func (e *refEntry) acquire() bool {
+	for {
+		s := e.state.Load()
+		if s&closedRef != 0 {
+			return false
+		}
+		if e.state.CompareAndSwap(s, s+1) {
+			return true
+		}
+	}
+}
+func (e *refEntry) drop() {
+	if e.state.Add(-1) == closedRef {
+		e.free()
+	}
+}
+func (e *refEntry) release() {
+	for {
+		s := e.state.Load()
+		if s&closedRef != 0 {
+			return
+		}
+		if e.state.CompareAndSwap(s, s|closedRef) {
+			if s == 0 {
+				e.free()
+			}
+			return
+		}
+	}
+}
+func (e *refEntry) free() {
+	refs.mu.Lock()
+	delete(refs.all, e)
+	refs.mu.Unlock()
+	C.ngp_defer_decref(e.obj)
+}
+
+// sendRef lets C take its own reference to r's object while it decodes.
+func (c *call) sendRef(r *pyRef) {
+	if !r.e.acquire() {
+		panic(convError("the Python object was released"))
+	}
+	b := c.holder()
+	b.refs = append(b.refs, r)
+	c.put(uint64(uintptr(r.e.obj)))
 }
 func (c *call) getRef() *pyRef {
 	if p := c.ptr(); p != nil {
@@ -497,11 +629,23 @@ func (c *call) getRef() *pyRef {
 // pyError is a Python exception travelling through Go code. If it gets back
 // to Python, the original exception object is raised again.
 type pyError struct {
-	ref *pyRef
-	msg string
+	ref  *pyRef
+	msg  string
+	exit bool // Python is shutting down and this goroutine is not serving a call
+	is   []error
 }
 
 func (e *pyError) Error() string { return e.msg }
+
+// Is makes errors.Is recognize the Go error that the exception stands for.
+func (e *pyError) Is(target error) bool {
+	for _, x := range e.is {
+		if errors.Is(x, target) {
+			return true
+		}
+	}
+	return false
+}
 
 type callback struct {
 	call
@@ -514,25 +658,196 @@ func (k *callback) invoke(r *pyRef, id int) error {
 	if len(k.buf) == 0 {
 		k.buf = make([]byte, 8)
 	}
-	C.ngp_callback(r.obj, C.int32_t(id), (*C.uint8_t)(&k.buf[0]), &k.ret)
-	runtime.KeepAlive(r)
-	if k.box != nil {
-		k.box.pin.Unpin()
+	if !r.e.acquire() {
+		return errors.New("the Python object was released")
 	}
+	crossing()
+	C.ngp_callback(r.e.obj, C.int32_t(id), (*C.uint8_t)(&k.buf[0]), &k.ret)
+	r.e.drop()
+	runtime.KeepAlive(r)
+	return k.result()
+}
+
+// object runs an operation on any Python object; see ngp_object. r may be nil.
+func (k *callback) object(r *pyRef, op int, name string) error {
+	var target unsafe.Pointer
+	if r != nil {
+		target = r.e.obj
+	}
+	s := C.CString(name)
+	defer C.free(unsafe.Pointer(s))
+	crossing()
+	C.ngp_object(target, C.int32_t(op), s, (*C.uint8_t)(&k.buf[0]), &k.ret)
+	return k.result()
+}
+
+func (k *callback) result() error {
+	k.unbox()
 	k.p = unsafe.Pointer(k.ret.buf)
 	if k.ret.failed == 0 {
 		return nil
 	}
-	e := &pyError{msg: "Python callback failed"}
+	e := &pyError{msg: "Python callback failed", exit: k.ret.failed == 2}
 	if k.ret.msg != nil {
 		e.msg = C.GoString(k.ret.msg)
 	}
 	if k.ret.exc != nil {
 		e.ref = newRef(k.ret.exc)
 	}
+	if i := k.ret.errcls; i >= 0 && *sentinels[i] != nil {
+		e.is = append(e.is, *sentinels[i])
+	}
+	switch k.ret.builtin {
+	case C.NGP_NOTEXIST:
+		e.is = append(e.is, fs.ErrNotExist)
+	case C.NGP_EXIST:
+		e.is = append(e.is, fs.ErrExist)
+	case C.NGP_PERMISSION:
+		e.is = append(e.is, fs.ErrPermission)
+	case C.NGP_TIMEOUT:
+		e.is = append(e.is, context.DeadlineExceeded, os.ErrDeadlineExceeded)
+	}
 	return e
 }
-func (k *callback) done() { C.ngp_ret_free(&k.ret) }
+func (k *callback) unbox() {
+	if k.box != nil {
+		k.box.release()
+		k.box = nil
+	}
+}
+func (k *callback) done() {
+	k.unbox()
+	C.ngp_ret_free(&k.ret)
+}
+
+// raise reports a failed callback whose Go type has no error result.
+func raise(err error) {
+	if e, ok := err.(*pyError); ok && e.exit {
+		runtime.Goexit() // the process is ending; do not make it crash
+	}
+	panic(err)
+}
+
+// ---------------------------------------------------- cross-heap cycle collector
+
+// See doc/gc.md. C finds the Python objects that only Go keeps alive. Here they
+// are mirrored in the Go heap, so that one run of Go's garbage collector
+// decides which of them can still be reached.
+
+// node mirrors one Python object.
+type node struct {
+	out   []*node
+	value unsafe.Pointer // what the handle of a wrapper object refers to
+}
+
+type probe struct {
+	handle uint64
+	node   weak.Pointer[node]
+}
+
+// snapshot is the list of references C is working on. Guarded by the GIL.
+var snapshot []*refEntry
+
+//export ngp_ref_count
+func ngp_ref_count() C.int64_t {
+	crossing()
+	refs.mu.Lock()
+	defer refs.mu.Unlock()
+	return C.int64_t(len(refs.all))
+}
+
+//export ngp_gc_kick
+func ngp_gc_kick() { go runtime.GC() }
+
+//export ngp_gc_refs
+func ngp_gc_refs(n *C.int64_t) *unsafe.Pointer {
+	refs.mu.Lock()
+	defer refs.mu.Unlock()
+	snapshot = make([]*refEntry, 0, len(refs.all))
+	for e := range refs.all {
+		snapshot = append(snapshot, e)
+	}
+	*n = C.int64_t(len(snapshot))
+	p := (*unsafe.Pointer)(C.ngp_alloc(C.size_t(8 * len(snapshot))))
+	for i, e := range snapshot {
+		unsafe.Slice(p, len(snapshot))[i] = e.obj
+	}
+	return p
+}
+
+func slot(h uint64) *unsafe.Pointer {
+	h--
+	return &handles.chunks[h/chunkSize].Load()[h%chunkSize]
+}
+
+// mirror builds the nodes and makes them, instead of the handle table, own the
+// Go values. No pointer to a node may remain on the stack after it returns.
+//
+//go:noinline
+func mirror(g *C.ngp_graph) []probe {
+	nodes := make([]*node, int(g.nnodes))
+	for i := range nodes {
+		nodes[i] = new(node) // one by one: a shared array would live or die as a whole
+	}
+	from, to := unsafe.Slice(g.from, int(g.nedges)), unsafe.Slice(g.to, int(g.nedges))
+	for i := range from {
+		n := nodes[from[i]]
+		n.out = append(n.out, nodes[to[i]])
+	}
+	for i, x := range unsafe.Slice(g.ref_node, len(snapshot)) {
+		if x >= 0 {
+			if r := snapshot[i].ref.Value(); r != nil {
+				r.shadow = nodes[x]
+			}
+		}
+	}
+	var probes []probe
+	for i, h := range unsafe.Slice((*uint64)(unsafe.Pointer(g.handle)), len(nodes)) {
+		if h != 0 {
+			nodes[i].value = atomic.SwapPointer(slot(h), nil)
+			probes = append(probes, probe{h, weak.Make(nodes[i])})
+		}
+	}
+	return probes
+}
+
+// ngp_gc_run zeroes the handles in g whose Go value was unreachable and gives
+// back all references that died. Python stands still because C holds the GIL.
+//
+//export ngp_gc_run
+func ngp_gc_run(g *C.ngp_graph) {
+	crossing()
+	probes := mirror(g)
+	// Not on this thread, which belongs to Python: gopy saw heap corruption then.
+	done := make(chan struct{})
+	go func() {
+		runtime.GC()
+		close(done)
+	}()
+	<-done
+	hs := unsafe.Slice((*uint64)(unsafe.Pointer(g.handle)), int(g.nnodes))
+	for i, k := 0, 0; i < len(hs); i++ {
+		if hs[i] == 0 {
+			continue
+		}
+		p := probes[k]
+		k++
+		if n := p.node.Value(); n != nil {
+			atomic.StorePointer(slot(p.handle), n.value)
+		} else {
+			dropHandle(p.handle)
+			hs[i] = 0
+		}
+	}
+	for _, e := range snapshot {
+		if r := e.ref.Value(); r != nil {
+			r.shadow = nil
+		} else {
+			e.release() // before its cleanup gets to run
+		}
+	}
+	snapshot = nil
+}
 
 // ------------------------------------------- blocking calls, context, iterators
 
@@ -564,7 +879,9 @@ func (c *call) withContext(f func(context.Context)) {
 	defer cancel()
 	done := make(chan *captured, 1)
 	go func() {
-		done <- protect(func() { f(ctx) })
+		cp := &captured{value: "Python is shutting down"} // if f ends the goroutine
+		defer func() { done <- cp }()
+		cp = protect(func() { f(ctx) })
 	}()
 	cp, _, exc := recv(done)
 	if exc != nil {
@@ -655,8 +972,10 @@ func iterSeq[T any](seq func(func(T) bool), enc func(*call, T)) *iterBox {
 			})
 		})
 	}
-	return &iterBox{
-		stop: func() { close(quit) },
+	var once sync.Once
+	stop := func() { once.Do(func() { close(quit) }) }
+	b := &iterBox{
+		stop: stop,
 		next: func(c *call) bool {
 			switch state {
 			case 0:
@@ -681,6 +1000,9 @@ func iterSeq[T any](seq func(func(T) bool), enc func(*call, T)) *iterBox {
 			return ok
 		},
 	}
+	// The cross-heap collector may free the box without closing it.
+	runtime.AddCleanup(b, func(stop func()) { stop() }, stop)
+	return b
 }
 
 type pair[K, V any] struct {

@@ -6,13 +6,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nanogopy/examples/kitchen/shapes"
+	"nanogopy/py"
 )
 
 // ---- constants, enums, errors
@@ -350,3 +354,193 @@ func Year(t time.Time) int                         { return t.Year() }
 func Collect() { runtime.GC() }
 
 func GoexitPanic(ctx context.Context) { panic(fmt.Sprintf("ctx %v", ctx.Err())) }
+
+// ---- Python objects owned by Go
+
+// Box holds Python objects in Go fields, and uses them from a goroutine.
+type Box struct {
+	Obj  *py.Object
+	Fn   func(int) (int, error)
+	stop chan struct{}
+}
+
+// Start calls Fn every millisecond. The goroutine keeps the box alive.
+func (b *Box) Start() {
+	b.stop = make(chan struct{})
+	go func(stop chan struct{}) {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+				b.Fn(i)
+			}
+		}
+	}(b.stop)
+}
+
+// Stopper returns a function that stops the goroutine without holding the box.
+func (b *Box) Stopper() func() { s := b.stop; return func() { close(s) } }
+
+var kept struct {
+	sync.Mutex
+	fn  func(int) (int, error)
+	obj *py.Object
+}
+
+// Keep stores callbacks for CallKept, which runs them after Keep has returned.
+func Keep(fn func(int) (int, error), obj *py.Object) {
+	kept.Lock()
+	defer kept.Unlock()
+	kept.fn, kept.obj = fn, obj
+}
+func CallKept(i int) (a int, b any, err error) {
+	kept.Lock()
+	defer kept.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if a, err = kept.fn(i); err != nil {
+			return
+		}
+		var o *py.Object
+		if o, err = kept.obj.Call(i); err == nil {
+			b, err = o.Value()
+		}
+	}()
+	<-done
+	return
+}
+
+func Identity(o *py.Object) *py.Object                                  { return o }
+func Objects(os []*py.Object) []*py.Object                              { return os }
+func AnyObject(o *py.Object) any                                        { return map[string]any{"o": o} }
+func WithObject(f func(*py.Object) *py.Object, o *py.Object) *py.Object { return f(o) }
+func IsNone(o *py.Object) bool                                          { return o == nil }
+func SameObject(a, b *py.Object) bool                                   { return a.Is(b) }
+func Str(o *py.Object) string                                           { return o.String() }
+func Value(o *py.Object) (any, error)                                   { return o.Value() }
+func AsInt(o *py.Object) (int, error)                                   { return py.As[int](o) }
+func Attr(o *py.Object, n string) (*py.Object, error)                   { return o.Attr(n) }
+func SetAttr(o *py.Object, n string, v any) error                       { return o.SetAttr(n, v) }
+func CallMethod(o *py.Object, n string, args ...any) (*py.Object, error) {
+	return o.CallMethod(n, args...)
+}
+func CallWithChan(o *py.Object) error { _, err := o.Call(make(chan int)); return err }
+func PathJoin(xs []string) (string, error) {
+	m, err := py.Import("posixpath")
+	if err != nil {
+		return "", err
+	}
+	args := make([]any, len(xs))
+	for i, x := range xs {
+		args[i] = x
+	}
+	r, err := m.CallMethod("join", args...)
+	if err != nil {
+		return "", err
+	}
+	return py.As[string](r)
+}
+
+// Released uses o after giving it back.
+func Released(o *py.Object) (*py.Object, error) {
+	o.Release()
+	o.Release()
+	if _, err := o.Call(); !errors.Is(err, py.ErrReleased) {
+		return nil, fmt.Errorf("got %v", err)
+	}
+	return o, nil // cannot be returned either
+}
+
+// ReleaseRace releases o while other goroutines are calling it.
+func ReleaseRace(o *py.Object) (calls int, err error) {
+	var wg sync.WaitGroup
+	var n atomic.Int64
+	bad := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if _, err := o.Call(); err != nil {
+					if !errors.Is(err, py.ErrReleased) {
+						bad <- err
+					}
+					return
+				}
+				n.Add(1)
+			}
+		}()
+	}
+	time.Sleep(2 * time.Millisecond)
+	o.Release()
+	wg.Wait()
+	select {
+	case err = <-bad:
+	default:
+	}
+	return int(n.Load()), err
+}
+
+// WeakGet returns a function that looks up o without keeping it alive.
+func WeakGet(o *py.Object) (func() *py.Object, error) {
+	w, err := o.Weak()
+	if err != nil {
+		return nil, err
+	}
+	return func() *py.Object { return w.Get() }, nil
+}
+
+// Hammer calls f from many goroutines, forever.
+func Hammer(f func(int) int, o *py.Object) {
+	for i := 0; i < 8; i++ {
+		go func() {
+			for n := 0; ; n++ {
+				if i%2 == 0 {
+					f(n)
+				} else {
+					o.Call(n)
+				}
+			}
+		}()
+	}
+}
+
+// Classify calls cb and tells which Go errors its exception stands for.
+func Classify(cb func() error) []string {
+	err := cb()
+	var out []string
+	for _, t := range []struct {
+		name string
+		err  error
+	}{
+		{"not found", ErrNotFound}, {"not exist", fs.ErrNotExist}, {"exist", fs.ErrExist},
+		{"permission", fs.ErrPermission}, {"context", context.DeadlineExceeded}, {"deadline", os.ErrDeadlineExceeded},
+	} {
+		if errors.Is(err, t.err) {
+			out = append(out, t.name)
+		}
+	}
+	return out
+}
+
+// Explain calls fn and describes its exception.
+func Explain(fn *py.Object) (typ, msg, traceback string, exc *py.Object) {
+	_, err := fn.Call()
+	var e *py.Error
+	if !errors.As(fmt.Errorf("wrapped: %w", err), &e) {
+		return "", "", "", nil
+	}
+	return e.Type, e.Message, e.Traceback(), e.Exception
+}
+
+// Reraise returns the exception of fn to Python as a *py.Error.
+func Reraise(fn *py.Object) error {
+	_, err := fn.Call()
+	var e *py.Error
+	if errors.As(err, &e) {
+		return fmt.Errorf("wrapped: %w", e)
+	}
+	return err
+}

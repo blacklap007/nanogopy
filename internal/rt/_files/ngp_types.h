@@ -24,7 +24,7 @@ typedef struct {
 enum {
   K_BOOL, K_INT, K_UINT, K_FLOAT, K_COMPLEX, K_STR, K_BYTES, K_SLICE, K_ARRAY, K_MAP,
   K_CLASS, K_IFACE, K_ENUM, K_FUNC, K_ITER, K_TIME, K_DURATION, K_ANY, K_OPT, K_TUPLE,
-  K_MEMVIEW, K_BORROW, K_INOUT
+  K_MEMVIEW, K_BORROW, K_INOUT, K_OBJECT
 };
 typedef struct ngp_type ngp_type;
 typedef struct ngp_func ngp_func;

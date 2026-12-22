@@ -33,11 +33,14 @@ const (
 	KMemview
 	KBorrow
 	KInout
+	KObject // *py.Object
 )
+
+const pyPath = "nanogopy/py"
 
 var kindNames = [...]string{"K_BOOL", "K_INT", "K_UINT", "K_FLOAT", "K_COMPLEX", "K_STR", "K_BYTES", "K_SLICE",
 	"K_ARRAY", "K_MAP", "K_CLASS", "K_IFACE", "K_ENUM", "K_FUNC", "K_ITER", "K_TIME", "K_DURATION", "K_ANY", "K_OPT",
-	"K_TUPLE", "K_MEMVIEW", "K_BORROW", "K_INOUT"}
+	"K_TUPLE", "K_MEMVIEW", "K_BORROW", "K_INOUT", "K_OBJECT"}
 
 // Type describes how a Go type crosses the language boundary.
 type Type struct {
@@ -63,7 +66,7 @@ func (t *Type) callsPython() bool {
 	if t == nil {
 		return false
 	}
-	if t.Kind == KFunc || t.Kind == KIface && t.Class.Adapter != nil {
+	if t.Kind == KFunc || t.Kind == KObject || t.Kind == KIface && t.Class.Adapter != nil {
 		return true
 	}
 	for _, i := range t.Items {
@@ -256,6 +259,8 @@ func (m *Module) classifyNew(t types.Type) (*Type, error) {
 			return unsupported("the type is not exported")
 		case !m.importable(o.Pkg().Path()):
 			return unsupported("the type is in an internal package")
+		case o.Pkg().Path() == pyPath && o.Name() == "Object":
+			return unsupported("use *py.Object")
 		}
 		if c := m.classOf[o]; c != nil {
 			if c.Iface != nil {
@@ -283,6 +288,10 @@ func (m *Module) classifyNew(t types.Type) (*Type, error) {
 	case *types.Basic:
 		return basic(t, u)
 	case *types.Pointer:
+		if isNamed(u.Elem(), pyPath, "Object") {
+			m.UsesPy = true
+			return &Type{Kind: KObject, Go: t}, nil
+		}
 		e, err := m.classify(u.Elem())
 		if err != nil {
 			return nil, err
@@ -318,7 +327,7 @@ func (m *Module) classifyNew(t types.Type) (*Type, error) {
 		if err != nil {
 			return nil, err
 		}
-		if k.Kind == KArray || k.Kind == KOpt {
+		if k.Kind == KArray || k.Kind == KOpt || k.Kind == KObject {
 			return unsupported("this map key has no hashable Python equivalent")
 		}
 		return &Type{Kind: KMap, Go: t, Key: k, Elem: e}, nil

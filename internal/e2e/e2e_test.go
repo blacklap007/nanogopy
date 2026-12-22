@@ -8,6 +8,8 @@
 //	linux/amd64+t  = /opt/python3.15t/bin/python3
 //	linux/arm64    = qemu-aarch64 /opt/arm64/bin/python3
 //	windows/amd64  = wine C:\python\python.exe
+//
+// NANOGOPY_TORTURE=20 also runs each scenario of tests/torture for 20 seconds.
 package e2e
 
 import (
@@ -16,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +60,19 @@ func unzip(t *testing.T, wheel, dir string) {
 }
 
 func TestPython(t *testing.T) {
+	run(t, "kitchen", []string{"./examples/kitchen", "./examples/kitchen/shapes", "./examples/feed"}, "tests/test_kitchen.py")
+}
+
+func TestTorture(t *testing.T) {
+	seconds := os.Getenv("NANOGOPY_TORTURE")
+	if seconds == "" {
+		t.Skip("NANOGOPY_TORTURE is not set")
+	}
+	run(t, "torture", []string{"./tests/torture"}, "tests/torture/run_torture.py", "seconds="+seconds)
+}
+
+// run builds a wheel of the packages and runs the script next to it.
+func run(t *testing.T, module string, pkgs []string, script string, args ...string) {
 	config := os.Getenv("NANOGOPY_PYTHONS")
 	portable := config != ""
 	if config == "" {
@@ -90,27 +106,27 @@ func TestPython(t *testing.T) {
 			b.once.Do(func() {
 				b.art, b.err = build.Build(build.Options{
 					Portable: portable, Jobs: 4,
-					Options: bind.Options{Name: "kitchen", Dir: root, Patterns: []string{"./examples/kitchen", "./examples/kitchen/shapes"}},
+					Options: bind.Options{Name: module, Dir: root, Patterns: pkgs},
 				}, targets[0])
 			})
 			if b.err != nil {
 				t.Fatal(b.err)
 			}
 			dir := t.TempDir()
-			wheel, err := b.art.WriteWheel(dir, build.Meta{Name: "kitchen", Version: "1.0"}, free)
+			wheel, err := b.art.WriteWheel(dir, build.Meta{Name: module, Version: "1.0"}, free)
 			if err != nil {
 				t.Fatal(err)
 			}
 			unzip(t, wheel, dir)
-			script, err := os.ReadFile(filepath.Join(root, "tests/test_kitchen.py"))
+			src, err := os.ReadFile(filepath.Join(root, script))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, "test_kitchen.py"), script, 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, filepath.Base(script)), src, 0o644); err != nil {
 				t.Fatal(err)
 			}
 			// Run from the wheel directory; Windows builds of Python may ignore PYTHONPATH.
-			c := exec.Command(cmd[0], append(cmd[1:], "test_kitchen.py")...)
+			c := exec.Command(cmd[0], slices.Concat(cmd[1:], []string{filepath.Base(script)}, args)...)
 			c.Dir = dir
 			c.Env = append(os.Environ(), "PYTHONPATH="+dir, "PYTHONDONTWRITEBYTECODE=1")
 			out, err := c.CombinedOutput()

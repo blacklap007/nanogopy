@@ -5,6 +5,7 @@ nanogopy turns a Go package into a Python extension module.
 - **One binary per platform** for CPython 3.12 and later, using the stable ABI. Free-threaded Python 3.15+ is an option.
 - **Cross-compiles by default.** Build Linux, macOS and Windows wheels on one machine, with no Python or SDK for the target.
 - **Plain Go.** Your package needs no imports and no wrapper code.
+- **Callbacks that last.** Go can store Python functions and objects and use them later, from any goroutine.
 - **Typed.** Every module comes with `.pyi` stubs.
 
 It follows [gopy](https://github.com/go-python/gopy) in what it does and
@@ -55,7 +56,8 @@ Anything that cannot be exposed is listed with the reason; `-strict` turns that 
 | `[]T`, `map[K]V` | `list`, `dict`; numeric slices also accept NumPy arrays and other buffers |
 | typed constants | `IntEnum` or `StrEnum` |
 | interfaces | classes; Python objects with the same methods are accepted |
-| `func` values | callables, in both directions |
+| `func` values | callables, in both directions; Go may keep them |
+| `*py.Object` | any Python object |
 | `iter.Seq`, `iter.Seq2`, `<-chan T` | iterators |
 | `context.Context` as first parameter | hidden; cancelled by Ctrl-C |
 | `time.Time`, `time.Duration` | `datetime`, `timedelta` |
@@ -72,6 +74,66 @@ Comments on the Go side adjust the result:
 //py:skip                  // do not expose
 ```
 
+## Callbacks and Python objects in Go
+
+A Go function can keep a Python callable and call it from a goroutine after it has returned:
+
+```go
+// Subscribe stores a callback and returns its number.
+func (f *Feed) Subscribe(cb func(symbol string, price float64) error) int
+```
+
+Give callback types an `error` result. Without one, a Python exception in a goroutine ends the process, and the
+build prints a warning.
+
+To hold any other Python object, use `*py.Object` from the package `nanogopy/py`:
+
+```go
+func Later(fn *py.Object, d time.Duration) {
+	time.AfterFunc(d, func() {
+		if _, err := fn.Call("hello"); err != nil {
+			log.Print(err)
+		}
+	})
+}
+```
+
+It also has `CallMethod`, `Attr`, `SetAttr`, `Value`, `Release` and `Weak`. Modules that import it need Go 1.26. Because nanogopy has
+no public address yet, they also need `replace nanogopy => /path/to/nanogopy` in their `go.mod`, followed by `go mod tidy`. [examples/feed](examples/feed/feed.go) shows both kinds, and
+[doc/gc.md](doc/gc.md) explains how the two garbage collectors cooperate.
+
+### Python exceptions as Go errors
+
+`errors.Is` recognizes the exception classes made from your `Err...` variables. For other exceptions, the module provides a decorator:
+
+```go
+var ErrNotFound = errors.New("not found")
+
+func Resolve(name string, lookup func(string) (string, error)) (string, error) {
+	v, err := lookup(name)
+	if errors.Is(err, ErrNotFound) {
+		return "unknown", nil
+	}
+	return v, err
+}
+```
+
+```python
+from hosts import ErrNotFound, go_errors, resolve
+
+@go_errors({KeyError: ErrNotFound, (ConnectionError, OSError): TimeoutError})
+def lookup(name):
+    return table[name]
+
+resolve("a", lookup)
+```
+
+- The first matching entry wins; `raise ErrNotFound("...")` works without the decorator.
+- `FileNotFoundError`, `FileExistsError` and `PermissionError` match `fs.ErrNotExist`, `fs.ErrExist` and `fs.ErrPermission`.
+  `TimeoutError` matches `context.DeadlineExceeded` and `os.ErrDeadlineExceeded`.
+- `errors.As` with a `*py.Error` gives the class name, message, traceback and the exception itself.
+- With several packages in one module, `go_errors` is in the top-level module.
+
 ## Things to know
 
 - **Slices and maps are copied.** `obj.items.append(x)` changes a copy; assign the whole list instead. Nested structs are not copied.
@@ -80,7 +142,23 @@ Comments on the Go side adjust the result:
 - **A panic in a goroutine you start ends the process**, as in any Go program. This includes a Python callback that raises there, if its Go type has no `error` result.
 - **Naive `datetime` values mean local time.** On Windows, Python cannot convert those before 1970; pass timezone-aware values.
 - **Two wrappers of one Go object** are equal (`==`) but not identical (`is`).
-- **References from Go to Python** are returned after Go's garbage collector runs, so callables and exceptions may live a little longer than expected.
+- **References from Go to Python** are returned after Go's garbage collector runs, so objects may live a little longer than expected. `Release` on a `*py.Object` returns one at once.
+- **Cycles through both languages** are freed by `gc.collect()` and Python's automatic collections. This pauses Python for one Go garbage collection.
+- **On free-threaded Python, cycles through both languages are never freed.** See [below](#free-threaded-python).
+
+## Free-threaded Python
+
+Add `-freethreaded` to also build a wheel for free-threaded Python 3.15 and later. Prefer the normal build unless you need
+threads to run Python code in parallel, because one thing does not work without the GIL: **a reference cycle that runs
+through both Go and Python is never freed.** For example:
+
+```python
+node.hook = lambda: node.id     # Go node -> Python function -> Go node
+```
+
+Everything else works, including stored callbacks, `Release`, `Weak`, and freeing objects that are not part of such a
+cycle. To avoid the leak, break the cycle yourself: set the field to `None`, offer an unsubscribe function, call
+`Release`, or hold the object with `Weak`. [doc/gc.md](doc/gc.md#6-limits) gives the reason.
 
 ## Call overhead
 
@@ -102,6 +180,7 @@ Calls that do little work are faster in plain Python. Go pays off when each call
 
 ```console
 $ go test ./...                                    # uses python3 from PATH
+$ NANOGOPY_TORTURE=20 go test -run Torture ./internal/e2e      # stress test, 20 s per scenario
 $ NANOGOPY_PYTHONS="linux/amd64 = /opt/py314/bin/python3" go test ./internal/e2e
 ```
 

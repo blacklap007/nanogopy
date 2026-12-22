@@ -9,6 +9,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,8 @@ type Module struct {
 	Consts   []*Const
 	Funcs    []*Func
 	Skipped  []Skip
+	Warnings []string
+	UsesPy   bool // some package imports package py
 	opts     Options
 	mainPath string
 	classOf  map[*types.TypeName]*Class
@@ -161,7 +164,7 @@ func Load(opts Options) (*Module, error) {
 		return nil, err
 	}
 	if len(pkgs) == 0 {
-		return nil, errors.New("no packages match")
+		return nil, noPackages(opts)
 	}
 	m := &Module{
 		opts: opts, Name: opts.Name,
@@ -182,7 +185,8 @@ func Load(opts Options) (*Module, error) {
 		if p.Module != nil && p.Module.Main {
 			m.RootDir, m.mainPath = p.Module.Dir, p.Module.Path
 		}
-		pk := &Pkg{Types: p.Types, PyName: safe(p.Name), Index: len(m.Pkgs), names: map[string]string{"GoError": "", "GoPanic": ""}}
+		m.UsesPy = m.UsesPy || p.Imports[pyPath] != nil || importsPy(p.Types, map[*types.Package]bool{})
+		pk := &Pkg{Types: p.Types, PyName: safe(p.Name), Index: len(m.Pkgs), names: map[string]string{"GoError": "", "GoPanic": "", "go_errors": ""}}
 		m.bound[p.Types] = pk
 		m.Pkgs = append(m.Pkgs, pk)
 		for _, f := range p.Syntax {
@@ -204,6 +208,9 @@ func Load(opts Options) (*Module, error) {
 			if seen[p.PyName] {
 				return nil, fmt.Errorf("two packages are named %s", p.PyName)
 			}
+			if p.PyName == "go_errors" {
+				return nil, errors.New("a package cannot be named go_errors; nanogopy uses this name")
+			}
 			seen[p.PyName] = true
 			p.Index++
 		}
@@ -211,6 +218,40 @@ func Load(opts Options) (*Module, error) {
 	m.collectTypes()
 	m.collectMembers()
 	return m, nil
+}
+
+// noPackages asks the go command why nothing was loaded; package packages
+// hides, for example, that go.mod is incomplete.
+func noPackages(opts Options) error {
+	cmd := exec.Command("go", append([]string{"list", "--"}, opts.Patterns...)...)
+	cmd.Dir, cmd.Env = opts.Dir, opts.Env
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return errors.New("no packages match")
+	}
+	return fmt.Errorf("no packages could be loaded:\n%s", strings.TrimSpace(string(out)))
+}
+
+// importsPy looks for package py among the known dependencies of p.
+func importsPy(p *types.Package, seen map[*types.Package]bool) bool {
+	if seen[p] {
+		return false
+	}
+	seen[p] = true
+	for _, i := range p.Imports() {
+		if i.Path() == pyPath || importsPy(i, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// warnCallback reports a callback type that cannot return a Python exception.
+func (m *Module) warnCallback(label, what string, t *Type) {
+	if t.Kind == KFunc && !t.Sig.Err {
+		m.Warnings = append(m.Warnings, fmt.Sprintf("%s: %s has no error result; "+
+			"if a goroutine calls it, a Python exception ends the process", label, what))
+	}
 }
 
 func isASCII(s string) bool {
@@ -633,6 +674,9 @@ func (m *Module) finishFunc(f *Func, o types.Object, sig *types.Signature, label
 	if len(s.Params) > 60 {
 		return bad("too many parameters")
 	}
+	for _, p := range s.Params {
+		m.warnCallback(label, "callback "+p.Name, p.Type)
+	}
 	return true
 }
 
@@ -716,6 +760,7 @@ func (m *Module) addFields(c *Class, st *types.Struct, label string, seen map[*t
 		name := m.pyName(v)
 		if m.claim(c.names, name, v.Name()) {
 			c.Fields = append(c.Fields, &Field{Name: name, GoName: v.Name(), Type: t, Doc: m.docs[v.Pos()].text})
+			m.warnCallback(label+"."+v.Name(), "callback field", t)
 		}
 	}
 	for _, s := range embedded {

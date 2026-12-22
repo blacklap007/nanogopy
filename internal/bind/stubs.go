@@ -194,12 +194,16 @@ func (m *Module) stubs() map[string]string {
 		fmt.Fprintf(&b, "from . import %s as %s\n", p.PyName, p.PyName)
 		out[p.PyName] = m.stub(p, false)
 	}
-	b.WriteString("\n" + errorStubs)
+	b.WriteString(importCallable + "\n" + importMapping + "\n\n" + errorStubs)
 	out[""] = b.String()
 	return out
 }
 
-const errorStubs = "class GoError(RuntimeError): ...\nclass GoPanic(GoError):\n    stack: str\n"
+const errorStubs = "class GoError(RuntimeError): ...\nclass GoPanic(GoError):\n    stack: str\n" +
+	"def go_errors[**P, R](mapping: _Mapping[type[BaseException] | tuple[type[BaseException], ...], type[Exception]], /)" +
+	" -> _Callable[[_Callable[P, R]], _Callable[P, R]]: ...\n"
+const importCallable = "from collections.abc import Callable as _Callable"
+const importMapping = "from collections.abc import Mapping as _Mapping"
 
 func (m *Module) stub(p *Pkg, top bool) string {
 	s := &stubGen{m: m, pkg: p, imports: map[string]bool{}, siblings: map[string]bool{}, shadow: map[string]bool{}}
@@ -215,6 +219,7 @@ func (m *Module) stub(p *Pkg, top bool) string {
 	}
 	var b strings.Builder
 	if top {
+		s.imports[importCallable], s.imports[importMapping] = true, true
 		b.WriteString(errorStubs)
 	} else {
 		s.imports["from . import GoError"] = true

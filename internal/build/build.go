@@ -111,7 +111,7 @@ func Build(opts Options, t Target) (*Artifact, error) {
 	} else {
 		defer removeLater(src)()
 	}
-	files := rt.Files()
+	files := rt.Files(m.UsesPy)
 	files["ngp_gen.go"], files["ngp_gen.h"] = gen.Go, gen.C
 	for name, text := range files {
 		if err := os.WriteFile(filepath.Join(src, name), []byte(text), 0o644); err != nil {

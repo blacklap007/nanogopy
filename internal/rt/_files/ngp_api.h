@@ -72,12 +72,19 @@
   X(PyObject *, PyErr_Occurred, (void), 2) \
   X(void, PyErr_Clear, (void), 2) \
   X(int, PyErr_ExceptionMatches, (PyObject *), 2) \
+  X(int, PyErr_GivenExceptionMatches, (PyObject *, PyObject *), 2) \
   X(PyObject *, PyErr_GetRaisedException, (void), 12) \
   X(void, PyErr_SetRaisedException, (PyObject *), 12) \
   X(int, PyErr_CheckSignals, (void), 2) \
   X(PyObject *, PyErr_NoMemory, (void), 2) \
   X(int, PyGILState_Ensure, (void), 2) \
   X(void, PyGILState_Release, (int), 2) \
+  X(Py_ssize_t, Py_REFCNT, (PyObject *), 14) \
+  X(int, Py_AddPendingCall, (int (*)(void *), void *), 2) \
+  X(PyObject *, PyModule_GetDict, (PyObject *), 2) \
+  X(PyObject *, PyDict_GetItemString, (PyObject *, const char *), 2) \
+  X(PyObject *, PyDict_Values, (PyObject *), 2) \
+  X(int, PyList_Append, (PyObject *, PyObject *), 2) \
   X(void *, PyEval_SaveThread, (void), 2) \
   X(void, PyEval_RestoreThread, (void *), 2)
 
@@ -85,4 +92,5 @@
 #define NGP_EXCS(X) \
   X(PyExc_TypeError) X(PyExc_ValueError) X(PyExc_OverflowError) \
   X(PyExc_RuntimeError) X(PyExc_AttributeError) X(PyExc_IndexError) \
-  X(PyExc_RecursionError) X(PyExc_ImportError) X(PyExc_BufferError)
+  X(PyExc_RecursionError) X(PyExc_ImportError) X(PyExc_BufferError) X(PyExc_ReferenceError) \
+  X(PyExc_FileNotFoundError) X(PyExc_FileExistsError) X(PyExc_PermissionError) X(PyExc_TimeoutError)

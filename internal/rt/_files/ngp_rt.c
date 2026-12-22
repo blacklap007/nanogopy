@@ -21,6 +21,7 @@
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
 #define NGP_EXPORT __attribute__((visibility("default")))
 #endif
 
@@ -35,6 +36,7 @@ static struct { NGP_FUNCS(X) } py;
 NGP_EXCS(X)
 #undef X
 static PyObject *Py_None, *Py_True, *Py_False;
+static PyObject *module_type, *type_type;
 static unsigned long py_version;
 
 static void *lookup(const char *name) {
@@ -70,6 +72,9 @@ static int load_api(void) {
 #undef X
   Py_None = lookup("_Py_NoneStruct");
   if (!Py_None && !missing) missing = "None";
+  module_type = lookup("PyModule_Type");
+  type_type = lookup("PyType_Type");
+  if ((!module_type || !type_type) && !missing) missing = "PyType_Type";
   if (missing) {
     if (py.PyErr_SetString && PyExc_ImportError) {
       snprintf(msg, sizeof msg, "%s requires CPython 3.12 or newer (missing %s)", NGP_NAME, missing);
@@ -138,27 +143,51 @@ void *ngp_alloc(size_t n) { return malloc(n ? n : 1); }
 
 // ------------------------------------------------- process and shutdown state
 
-static int finalizing, forked;
+static int finalizing, forked, free_threaded;
+static int attached;           // goroutines that are inside Python or on the way
+static __thread int in_call;   // this thread is running a call from Python to Go
 
 static int unusable(void) {
-  return __atomic_load_n(&finalizing, __ATOMIC_RELAXED) || __atomic_load_n(&forked, __ATOMIC_RELAXED);
+  return __atomic_load_n(&finalizing, __ATOMIC_SEQ_CST) || __atomic_load_n(&forked, __ATOMIC_RELAXED);
 }
 #ifndef _WIN32
 static void after_fork_child(void) { forked = 1; }
 #endif
 
+// Attaches a goroutine to Python. Fails during shutdown and after fork.
+static int enter(int *gil) {
+  __atomic_add_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  if (!unusable()) {
+    *gil = py.PyGILState_Ensure();
+    return 1;
+  }
+  __atomic_sub_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  return 0;
+}
+static void leave(int gil) {
+  py.PyGILState_Release(gil);
+  __atomic_sub_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+}
+
 // References dropped by Go while it does not hold the GIL. Pushed onto a
-// lock-free stack, and drained at the start of the next call from Python.
+// lock-free stack, and drained at the start of the next call from Python or
+// when the main thread next runs Python code.
 typedef struct pending { struct pending *next; void *p; int is_view; } pending;
 static pending *pending_head;
+static int drain_soon(void *arg);
 
 static void defer_release(void *p, int is_view) {
   pending *n = malloc(sizeof *n);
   if (!n) return;  // leak rather than crash
   n->p = p;
   n->is_view = is_view;
-  n->next = __atomic_load_n(&pending_head, __ATOMIC_RELAXED);
-  while (!__atomic_compare_exchange_n(&pending_head, &n->next, n, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+  pending *head = __atomic_load_n(&pending_head, __ATOMIC_RELAXED);
+  do n->next = head;
+  while (!__atomic_compare_exchange_n(&pending_head, &head, n, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+  if (head) return;  // already requested. n may be gone by now
+  __atomic_add_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  if (!unusable()) py.Py_AddPendingCall(drain_soon, NULL);  // needs no GIL; may fail if the queue is full
+  __atomic_sub_fetch(&attached, 1, __ATOMIC_SEQ_CST);
 }
 void ngp_defer_decref(void *obj) { if (obj) defer_release(obj, 0); }
 
@@ -178,6 +207,8 @@ static void drain_pending(void) {
   if (exc) py.PyErr_SetRaisedException(exc);
 }
 
+static int drain_soon(void *arg) { (void)arg; drain_pending(); return 0; }
+
 // ----------------------------------------------------------- Python-side types
 
 typedef struct { uint64_t handle, addr; int32_t cls; } obj_data;
@@ -186,7 +217,7 @@ typedef struct { uint64_t handle; const ngp_type *elem; } iter_data;
 
 static PyObject *obj_type, *func_type, *iter_type;
 static PyObject *classes[NGP_NCLASSES + 1], *enums[NGP_NENUMS + 1], *enum_maps[NGP_NENUMS + 1];
-static PyObject *excs[NGP_NEXCS + 1], *go_error, *go_panic, *method_type, *not_implemented;
+static PyObject *excs[NGP_NEXCS + 1], *go_errors, *go_error, *go_panic, *method_type, *not_implemented;
 static PyObject *dt_datetime, *dt_timedelta, *dt_timezone, *dt_utc, *dt_epoch;
 static PyObject *mod_names[NGP_NMODS];
 static ptrdiff_t obj_offset = -1;  // same for every subclass of obj_type
@@ -197,11 +228,17 @@ static iter_data *iter_of(PyObject *o) { return py.PyObject_GetTypeData(o, iter_
 
 static int is_obj(PyObject *o) { return py.PyType_IsSubtype(type_of(o), obj_type); }
 
+// A __del__ method or weakref callback can still see wrappers of a dead cycle.
+static PyObject *gone(const char *what) {
+  raisef(PyExc_ReferenceError, "the Go value of this %s object was already garbage-collected", what);
+  return NULL;
+}
 static uint64_t handle_of(PyObject *o) {
   uint64_t h = __atomic_load_n(&obj_of(o)->handle, __ATOMIC_ACQUIRE);
   if (!h) {
     char b[128];
-    raisef(PyExc_TypeError, "%s object is not initialized (was __init__ called?)", type_name(o, b, sizeof b));
+    if (obj_of(o)->cls < 0) gone(type_name(o, b, sizeof b));
+    else raisef(PyExc_TypeError, "%s object is not initialized (was __init__ called?)", type_name(o, b, sizeof b));
   }
   return h;
 }
@@ -254,7 +291,7 @@ typedef struct {
   size_t len, cap;
   kept *k;
   int nk, ck, depth;
-  uint8_t sbuf[256];
+  _Alignas(8) uint8_t sbuf[256];  // Go reads 8-byte values from it
   kept sk[8];
 } encoder;
 
@@ -562,7 +599,7 @@ static int enc_duration(encoder *e, PyObject *o) {
 }
 
 // Tags for dynamically typed values; keep in sync with ngp_rt.go.
-enum { A_NIL, A_BOOL, A_INT, A_FLOAT, A_STR, A_BYTES, A_LIST, A_DICT, A_OBJ, A_UINT, A_COMPLEX, A_TIME, A_DURATION };
+enum { A_NIL, A_BOOL, A_INT, A_FLOAT, A_STR, A_BYTES, A_LIST, A_DICT, A_OBJ, A_UINT, A_COMPLEX, A_TIME, A_DURATION, A_PY };
 
 static int enc_any(encoder *e, PyObject *o) {
   if (o == Py_None) return put(e, A_NIL);
@@ -646,6 +683,7 @@ static int enc(encoder *e, const ngp_type *t, PyObject *o) {
     return !v || keep_nested(e, o) || put(e, v) ? -1 : 0;
   case K_IFACE: {
     if (o == Py_None) return put(e, 0);
+    if (is_obj(o) && obj_of(o)->cls < 0) return handle_of(o) ? 0 : -1;
     if (is_obj(o) && obj_of(o)->handle)
       return keep_nested(e, o) || put(e, 1) || put(e, (uint64_t)obj_of(o)->cls) || put(e, obj_of(o)->handle) ? -1 : 0;
     const ngp_class *c = &ngp_classes[t->idx];
@@ -666,6 +704,7 @@ static int enc(encoder *e, const ngp_type *t, PyObject *o) {
     if (o == Py_None) return put(e, 0);
     if (!py.PyCallable_Check(o)) return expected("a callable", o);
     return enc_ref(e, o);
+  case K_OBJECT: return o == Py_None ? put(e, 0) : enc_ref(e, o);
   case K_TIME: return enc_time(e, o);
   case K_DURATION: return enc_duration(e, o);
   case K_ANY: return enc_any(e, o);
@@ -738,6 +777,12 @@ static PyObject *new_func(ngp_func *fn, uint64_t handle);
 static PyObject *new_iter(const ngp_type *elem, uint64_t handle);
 static PyObject *dec(const ngp_type *t, const uint8_t **p);
 
+// Takes a new reference to an object that Go keeps alive meanwhile.
+static PyObject *borrowed(uint64_t p) {
+  PyObject *o = p ? (PyObject *)(uintptr_t)p : Py_None;
+  py.Py_IncRef(o);
+  return o;
+}
 static PyObject *dec_any(const uint8_t **p) {
   uint64_t n;
   const uint8_t *q;
@@ -751,6 +796,7 @@ static PyObject *dec_any(const uint8_t **p) {
   case A_BYTES: q = get_raw(p, 1, &n); return py.PyBytes_FromStringAndSize((const char *)q, (Py_ssize_t)n);
   case A_TIME: return dec_time(p);
   case A_DURATION: return timedelta(0, 0, (int64_t)get(p) / 1000);
+  case A_PY: return borrowed(get(p));
   case A_OBJ: { int32_t c = (int32_t)get(p); uint64_t h = get(p); return new_object(c, h, get(p)); }
   case A_LIST: {
     n = get(p);
@@ -839,9 +885,10 @@ static PyObject *dec(const ngp_type *t, const uint8_t **p) {
   case K_IFACE: {
     uint64_t tag = get(p);
     if (tag == 1) { int32_t c = (int32_t)get(p); uint64_t h = get(p); return new_object(c, h, get(p)); }
-    if (tag == 2) { PyObject *o = (PyObject *)(uintptr_t)get(p); py.Py_IncRef(o); return o; }
+    if (tag == 2) return borrowed(get(p));
     break;
   }
+  case K_OBJECT: return borrowed(get(p));
   case K_FUNC: { uint64_t h = get(p); if (h) return new_func(t->fn, h); break; }
   case K_ITER: { uint64_t h = get(p); if (h) return new_iter(t->elem, h); break; }
   case K_TIME: return dec_time(p);
@@ -902,6 +949,7 @@ static PyObject *invoke(int32_t thunk, encoder *e, int hold_gil, const ngp_type 
            "Use the 'spawn' or 'forkserver' multiprocessing start method", NGP_NAME);
     return NULL;
   }
+  in_call++;
   if (hold_gil) {
     ngp_dispatch(thunk, &f);
   } else {
@@ -909,6 +957,7 @@ static PyObject *invoke(int32_t thunk, encoder *e, int hold_gil, const ngp_type 
     ngp_dispatch(thunk, &f);
     py.PyEval_RestoreThread(ts);
   }
+  in_call--;
   enc_free(e, 1);
   if (f.status != NGP_OK) {
     raise_reply(&f);
@@ -1001,6 +1050,7 @@ static PyObject *func_vectorcall(PyObject *callable, PyObject *const *args, size
 
   enc_init(&e, 0);
   if (fn->flags & F_CLOSURE) {
+    if (!fd->handle) { gone(fn->qualname); goto fail; }
     if (put(&e, fd->handle)) goto fail;
   } else if (self && !(fn->flags & F_CTOR)) {
     uint64_t h = handle_of(self);
@@ -1122,6 +1172,7 @@ static PyObject *iter_self(PyObject *o) { py.Py_IncRef(o); return o; }
 static PyObject *iter_next(PyObject *o) {
   encoder e;
   iter_data *d = iter_of(o);
+  if (!d->handle) return gone("iterator");
   drain_pending();
   enc_init(&e, 0);
   put(&e, d->handle);
@@ -1172,18 +1223,42 @@ static char *describe(PyObject *exc) {
   return m;
 }
 
+// Attaches to Python for one callback. On failure r holds the error.
+static int ret_begin(ngp_ret *r, int *gil) {
+  static const char msg[] = "Python callback called after interpreter shutdown or fork";
+  memset(r, 0, sizeof *r);
+  r->errcls = -1;
+  if (enter(gil)) return 1;
+  r->failed = in_call ? 1 : 2;
+  if ((r->msg = malloc(sizeof msg))) memcpy(r->msg, msg, sizeof msg);
+  return 0;
+}
+static void ret_value(ngp_ret *r, encoder *e) {
+  r->buf = e->p != e->sbuf ? e->p : malloc(e->len + 1);
+  if (e->p == e->sbuf && r->buf) memcpy(r->buf, e->p, e->len);
+  r->nkept = e->nk;
+  r->kept = e->k != e->sk ? (void *)e->k : malloc(sizeof(kept) * (e->nk + 1));
+  if (e->k == e->sk && r->kept) memcpy(r->kept, e->k, sizeof(kept) * e->nk);
+  if (!r->buf || !r->kept) abort();
+}
+static void ret_error(ngp_ret *r) {
+  r->failed = 1;
+  r->exc = py.PyErr_GetRaisedException();
+  if (!r->exc) return;
+  r->msg = describe(r->exc);
+  for (int i = 0; i < NGP_NEXCS && r->errcls < 0; i++)
+    if (py.PyErr_GivenExceptionMatches(r->exc, excs[i])) r->errcls = i;
+  PyObject *std[] = {PyExc_FileNotFoundError, PyExc_FileExistsError, PyExc_PermissionError, PyExc_TimeoutError};
+  for (int i = 0; i < 4 && !r->builtin; i++)
+    if (py.PyErr_GivenExceptionMatches(r->exc, std[i])) r->builtin = NGP_NOTEXIST + i;
+}
+
 void ngp_callback(void *target, int32_t id, const uint8_t *in, ngp_ret *r) {
   const ngp_cb *cb = &ngp_cbs[id];
   PyObject *args[MAX_PARAMS + 1], *fn = target, *res = NULL;
   int n = 0;
-  memset(r, 0, sizeof *r);
-  if (unusable()) {
-    static const char msg[] = "Python callback called after interpreter shutdown or fork";
-    r->failed = 1;
-    if ((r->msg = malloc(sizeof msg))) memcpy(r->msg, msg, sizeof msg);
-    return;
-  }
-  int gil = py.PyGILState_Ensure();
+  int gil;
+  if (!ret_begin(r, &gil)) return;
   while (n < cb->nparams && (args[n + 1] = dec(cb->params[n], &in))) n++;
   if (n == cb->nparams) {
     if (cb->method) fn = py.PyObject_GetAttrString(target, cb->method);
@@ -1199,23 +1274,53 @@ void ngp_callback(void *target, int32_t id, const uint8_t *in, ngp_ret *r) {
       py.Py_DecRef(res);
       res = NULL;
     } else {
-      r->buf = e.p != e.sbuf ? e.p : malloc(e.len + 1);
-      if (e.p == e.sbuf && r->buf) memcpy(r->buf, e.p, e.len);
-      r->nkept = e.nk;
-      r->kept = e.k != e.sk ? (void *)e.k : malloc(sizeof(kept) * (e.nk + 1));
-      if (e.k == e.sk && r->kept) memcpy(r->kept, e.k, sizeof(kept) * e.nk);
-      if (!r->buf || !r->kept) abort();
+      ret_value(r, &e);
     }
   }
-  if (res) {
-    py.Py_DecRef(res);
-  } else {
-    PyObject *exc = py.PyErr_GetRaisedException();
-    r->failed = 1;
-    r->exc = exc;
-    if (exc) r->msg = describe(exc);
+  if (res) py.Py_DecRef(res);
+  else ret_error(r);
+  leave(gil);
+}
+
+// Operations of *py.Object; keep in sync with py/bridge.go. The arguments are
+// a count followed by that many dynamically typed values.
+void ngp_object(void *target, int32_t op, const char *name, const uint8_t *in, ngp_ret *r) {
+  enum { CALL, GETATTR, SETATTR, VALUE, STR, IMPORT };
+  int64_t n = 0, nargs = (int64_t)get(&in);
+  int gil, rc = -1;
+  if (!ret_begin(r, &gil)) return;
+  PyObject *res = NULL, **args = malloc(sizeof(PyObject *) * (size_t)(nargs + 1));
+  encoder e;
+  enc_init(&e, 1);
+  if (!args) abort();
+  while (n < nargs && (args[n + 1] = dec_any(&in))) n++;
+  if (n == nargs) switch (op) {
+    case CALL: {
+      PyObject *fn = *name ? py.PyObject_GetAttrString(target, name) : target;
+      if (fn) res = py.PyObject_Vectorcall(fn, args + 1, (size_t)n | (size_t)1 << (8 * sizeof(size_t) - 1), NULL);
+      if (*name) xdecref(fn);
+      break;
+    }
+    case GETATTR: res = py.PyObject_GetAttrString(target, name); break;
+    case SETATTR: rc = py.PyObject_SetAttrString(target, name, args[1]); break;
+    case VALUE: rc = enc_any(&e, target); break;
+    case STR: {
+      PyObject *s = py.PyObject_Str(target);
+      rc = s ? enc_str(&e, s) || keep(&e, s, 0) : -1;
+      if (rc) xdecref(s);
+      break;
+    }
+    case IMPORT: res = py.PyImport_ImportModule(name); break;
   }
-  py.PyGILState_Release(gil);
+  if (res) {  // the reference goes to Go
+    rc = put(&e, res == Py_None ? 0 : (uint64_t)(uintptr_t)res);
+    if (res == Py_None) py.Py_DecRef(res);
+  }
+  if (rc) { ret_error(r); enc_free(&e, 0); }
+  else ret_value(r, &e);
+  for (int64_t i = 0; i < n; i++) py.Py_DecRef(args[i + 1]);
+  free(args);
+  leave(gil);
 }
 
 void ngp_ret_free(ngp_ret *r) {
@@ -1230,18 +1335,224 @@ void ngp_ret_free(ngp_ret *r) {
 // Lets Ctrl-C interrupt a blocked Go call. Returns an owned exception or NULL.
 void *ngp_check_signals(void) {
   PyObject *exc = NULL;
-  if (unusable()) return NULL;
-  int gil = py.PyGILState_Ensure();
+  int gil;
+  if (!enter(&gil)) return NULL;
   if (py.PyErr_CheckSignals()) exc = py.PyErr_GetRaisedException();
-  py.PyGILState_Release(gil);
+  leave(gil);
   return exc;
+}
+
+// ------------------------------------------------- cross-heap cycle collector
+
+// Finds Python objects that only Go keeps alive, so that Go's garbage collector
+// can decide about cycles through both heaps. See doc/gc.md. Runs with the
+// GIL held from start to end and calls no Python code before drain_pending.
+// Any doubt counts as "referenced from elsewhere", which keeps the object.
+
+typedef struct {
+  PyObject *o;
+  int64_t found;  // references seen from other nodes and from Go
+  uint8_t walk;   // has references to follow
+  uint8_t live;   // reachable from something other than Go
+  uint8_t useful; // leads to a wrapper of a Go value
+} gc_node;
+static struct {
+  gc_node *n;
+  int64_t *tab, *from, *to;  // tab: open-addressing hash table of node numbers
+  int64_t len, cap, tabcap, nedges, ecap, cur;
+} G;
+static int64_t gc_threshold = 1000;
+
+static void *mem(void *p, int64_t n) {
+  if (!(p = realloc(p, (size_t)(n ? n : 1)))) abort();  // as Go does
+  return p;
+}
+static int64_t *gc_find(PyObject *o) {
+  uint64_t h = ((uint64_t)(uintptr_t)o >> 4) * 0x9E3779B97F4A7C15ull;
+  for (int64_t i = (int64_t)(h >> 20) & (G.tabcap - 1);; i = (i + 1) & (G.tabcap - 1))
+    if (G.tab[i] < 0 || G.n[G.tab[i]].o == o) return &G.tab[i];
+}
+// The Go handle inside a wrapper object, or NULL for other objects.
+static uint64_t *handle_slot(PyObject *o) {
+  PyObject *t = type_of(o);
+  if (t == func_type) return &func_of(o)->handle;
+  if (t == iter_type) return &iter_of(o)->handle;
+  return py.PyType_IsSubtype(t, obj_type) ? &obj_of(o)->handle : NULL;
+}
+static int64_t gc_add(PyObject *o) {  // -1: cannot lead anywhere
+  int64_t *s = gc_find(o), i = *s;
+  if (i >= 0) return i;
+  PyObject *t = type_of(o);
+  int walk = !!(py.PyType_GetFlags(t) & 1 << 14 /* HAVE_GC */);
+  int (*is_gc)(PyObject *) = walk ? (int (*)(PyObject *))py.PyType_GetSlot(t, 61 /* Py_tp_is_gc */) : NULL;
+  if (is_gc) walk = is_gc(o);
+  if (!walk && !handle_slot(o)) return -1;
+  // Types and modules are practically never garbage, and lead to everything.
+  if (py.PyType_IsSubtype(t, type_type) || py.PyType_IsSubtype(t, module_type)) walk = 0;
+  if (G.len == G.cap) G.n = mem(G.n, (int64_t)sizeof(gc_node) * (G.cap *= 2));
+  G.n[i = *s = G.len++] = (gc_node){.o = o, .walk = (uint8_t)walk};
+  if (G.len * 2 > G.tabcap) {
+    G.tabcap *= 2;
+    G.tab = mem(G.tab, 8 * G.tabcap);
+    memset(G.tab, 0xff, 8 * (size_t)G.tabcap);
+    for (int64_t j = 0; j < G.len; j++) *gc_find(G.n[j].o) = j;
+  }
+  return i;
+}
+static int gc_visit(PyObject *o, void *arg) {
+  (void)arg;
+  int64_t i = o ? gc_add(o) : -1;
+  if (i < 0) return 0;
+  G.n[i].found++;
+  if (G.nedges == G.ecap) {
+    G.ecap *= 2;
+    G.from = mem(G.from, 8 * G.ecap);
+    G.to = mem(G.to, 8 * G.ecap);
+  }
+  G.from[G.nedges] = G.cur;
+  G.to[G.nedges++] = i;
+  return 0;
+}
+static Py_ssize_t refcount(PyObject *o) {
+  if (py.Py_REFCNT) return py.Py_REFCNT(o);
+  return *(Py_ssize_t *)o;  // 3.12 and 3.13 with the GIL: fixed by the abi3 object header
+}
+// Extends `live` along the edges, or `useful` against them.
+static void gc_spread(int back) {
+  int64_t *a = back ? G.to : G.from, *b = back ? G.from : G.to, n = 0;
+  int64_t *start = calloc((size_t)G.len + 2, 8), *adj = mem(NULL, 8 * G.nedges), *todo = mem(NULL, 8 * G.len);
+  if (!start) abort();
+#define FLAG(i) (*(back ? &G.n[i].useful : &G.n[i].live))
+  for (int64_t i = 0; i < G.nedges; i++) start[a[i] + 2]++;
+  for (int64_t i = 2; i < G.len + 2; i++) start[i] += start[i - 1];
+  for (int64_t i = 0; i < G.nedges; i++) adj[start[a[i] + 1]++] = b[i];
+  for (int64_t i = 0; i < G.len; i++) if (FLAG(i)) todo[n++] = i;
+  while (n) {
+    int64_t i = todo[--n];
+    for (int64_t j = start[i]; j < start[i + 1]; j++)
+      if (!FLAG(adj[j])) { FLAG(adj[j]) = 1; todo[n++] = adj[j]; }
+  }
+#undef FLAG
+  free(start); free(adj); free(todo);
+}
+
+// Returns whether Go's garbage collector ran.
+static int cross_collect(void) {
+  int64_t nrefs, *node_of, *map, n = 0, m = 0;
+  int run = 0;
+  void **target = (void **)ngp_gc_refs(&nrefs);
+  G.len = G.nedges = 0;
+  G.cap = G.ecap = 1024;
+  G.tabcap = 4096;
+  G.n = mem(NULL, (int64_t)sizeof(gc_node) * G.cap);
+  G.from = mem(NULL, 8 * G.ecap);
+  G.to = mem(NULL, 8 * G.ecap);
+  G.tab = mem(NULL, 8 * G.tabcap);
+  memset(G.tab, 0xff, 8 * (size_t)G.tabcap);
+  node_of = mem(NULL, 8 * nrefs);
+
+  // Do not search the namespaces of imported modules either.
+  PyObject *mods = py.PyDict_Values(py.PyImport_GetModuleDict());
+  if (!mods) py.PyErr_Clear();
+  for (Py_ssize_t i = 0, c = mods ? py.PyList_Size(mods) : 0; i < c; i++) {
+    PyObject *mod = py.PyList_GetItem(mods, i);
+    int64_t j = is_a(mod, module_type) ? gc_add(py.PyModule_GetDict(mod)) : -1;
+    if (j >= 0) { G.n[j].walk = 0; G.n[j].live = 1; }
+  }
+  for (int64_t i = 0; i < nrefs; i++) {
+    node_of[i] = gc_add(target[i]);
+    if (node_of[i] >= 0) G.n[node_of[i]].found++;
+  }
+  for (int64_t i = 0; i < G.len; i++) {  // G.len grows meanwhile
+    PyObject *o = G.n[i].o;
+    int (*traverse)(PyObject *, int (*)(PyObject *, void *), void *) = !G.n[i].walk ? NULL :
+        (int (*)(PyObject *, int (*)(PyObject *, void *), void *))py.PyType_GetSlot(type_of(o), 71 /* Py_tp_traverse */);
+    G.cur = i;
+    if (traverse) traverse(o, gc_visit, NULL);
+  }
+  for (int64_t i = 0; i < G.len; i++) if (refcount(G.n[i].o) != G.n[i].found) G.n[i].live = 1;
+  gc_spread(0);
+
+  for (int64_t i = 0; i < nrefs; i++) run |= node_of[i] >= 0 && !G.n[node_of[i]].live;
+  if (run) {
+    for (int64_t i = 0; i < G.len; i++) {
+      uint64_t *h = G.n[i].live ? NULL : handle_slot(G.n[i].o);
+      G.n[i].useful = h && *h;
+    }
+    gc_spread(1);
+    map = mem(NULL, 8 * G.len);
+    uint64_t *handle = mem(NULL, 8 * G.len);
+    for (int64_t i = 0; i < G.len; i++) {
+      map[i] = G.n[i].live || !G.n[i].useful ? -1 : n;
+      if (map[i] < 0) continue;
+      uint64_t *h = handle_slot(G.n[i].o);
+      handle[n++] = h ? *h : 0;
+    }
+    for (int64_t i = 0; i < G.nedges; i++) {
+      int64_t a = map[G.from[i]], b = map[G.to[i]];
+      if (a >= 0 && b >= 0) { G.from[m] = a; G.to[m++] = b; }
+    }
+    for (int64_t i = 0; i < nrefs; i++) if (node_of[i] >= 0) node_of[i] = map[node_of[i]];
+    ngp_graph g = {n, m, G.from, G.to, handle, node_of};
+    ngp_gc_run(&g);
+    for (int64_t i = 0; i < G.len; i++) {
+      uint64_t *h = map[i] < 0 || handle[map[i]] ? NULL : handle_slot(G.n[i].o);
+      if (!h || !*h) continue;
+      *h = 0;
+      if (is_obj(G.n[i].o)) obj_of(G.n[i].o)->cls = -1;
+    }
+    free(map); free(handle);
+  }
+  free(target); free(node_of); free(G.n); free(G.tab); free(G.from); free(G.to);
+  xdecref(mods);
+  drain_pending();  // frees what died
+  return run;
+}
+
+// Called by Python's garbage collector, through gc.callbacks.
+static PyObject *gc_hook(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+  static int busy;
+  (void)self;
+  const char *phase = nargs == 2 ? py.PyUnicode_AsUTF8AndSize(args[0], NULL) : NULL;
+  PyObject *gen = nargs == 2 ? py.PyDict_GetItemString(args[1], "generation") : NULL;
+  int ov;
+  if (phase && gen && !strcmp(phase, "stop") && !unusable()) {
+    int full = py.PyLong_AsLongLongAndOverflow(gen, &ov) == 2;
+    int64_t refs = ngp_ref_count();
+    if (refs && (full || refs >= __atomic_load_n(&gc_threshold, __ATOMIC_RELAXED))) {
+      drain_pending();
+      int ran = 0;
+      if (!free_threaded && !busy) {
+        busy = 1;
+        ran = cross_collect();
+        busy = 0;
+      }
+      // Many references to small Go objects do not make Go's collector run.
+      if (!ran && (free_threaded || refs >= gc_threshold)) ngp_gc_kick();
+      __atomic_store_n(&gc_threshold, refs * 2 > 1000 ? refs * 2 : 1000, __ATOMIC_RELAXED);
+    }
+  }
+  py.PyErr_Clear();
+  py.Py_IncRef(Py_None);
+  return Py_None;
 }
 
 // ---------------------------------------------------------------- module setup
 
 static PyObject *at_shutdown(PyObject *self, PyObject *arg) {
   (void)self; (void)arg;
-  __atomic_store_n(&finalizing, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&finalizing, 1, __ATOMIC_SEQ_CST);
+  // Python kills or freezes threads that want the GIL once it shuts down, so
+  // let goroutines that are inside Python get out first.
+  void *ts = py.PyEval_SaveThread();
+  for (int i = 0; i < 2000 && __atomic_load_n(&attached, __ATOMIC_SEQ_CST); i++) {
+#ifdef _WIN32
+    Sleep(1);
+#else
+    usleep(1000);
+#endif
+  }
+  py.PyEval_RestoreThread(ts);
   py.Py_IncRef(Py_None);
   return Py_None;
 }
@@ -1252,6 +1563,7 @@ static PyObject *live_handles(PyObject *self, PyObject *arg) {
 static PyMethodDef mod_methods[] = {
   {"_nanogopy_live", live_handles, 4 /* METH_NOARGS */, "Number of Go objects currently held by Python."},
   {"_nanogopy_exit", at_shutdown, 4, NULL},
+  {"_nanogopy_gc", (PyCFunction)(void *)gc_hook, 0x80 /* METH_FASTCALL */, NULL},
   {0},
 };
 
@@ -1336,6 +1648,24 @@ static int init_types(PyObject *literal) {
   return 0;
 }
 
+#include "ngp_errors.h"  // made from ngp_errors.py
+
+static int init_go_errors(void) {
+  PyObject *known[] = {go_error, PyExc_FileNotFoundError, PyExc_FileExistsError, PyExc_PermissionError, PyExc_TimeoutError};
+  PyObject *exec = import_attr("builtins", "exec"), *a[] = {py.PyUnicode_FromString(go_errors_src), py.PyDict_New()};
+  PyObject *t = py.PyTuple_New(5);
+  CHECK(exec && a[0] && a[1] && t);
+  for (int i = 0; i < 5; i++) { py.Py_IncRef(known[i]); py.PyTuple_SetItem(t, i, known[i]); }
+  CHECK(!py.PyDict_SetItemString(a[1], "KNOWN", t) && !py.PyDict_SetItemString(a[1], "GoError", go_error) &&
+        !py.PyDict_SetItemString(a[1], "__name__", mod_names[0]));
+  PyObject *r = py.PyObject_Vectorcall(exec, a, 2, NULL);
+  CHECK(r);
+  CHECK(go_errors = py.PyDict_GetItemString(a[1], "go_errors"));
+  py.Py_IncRef(go_errors);
+  py.Py_DecRef(r); py.Py_DecRef(t); py.Py_DecRef(exec); py.Py_DecRef(a[0]); py.Py_DecRef(a[1]);
+  return 0;
+}
+
 static int init_errors(void) {
   char name[512];
   const char *top = str_of(mod_names[0]);
@@ -1347,7 +1677,7 @@ static int init_errors(void) {
     snprintf(name, sizeof name, "%s.%s", str_of(mod_names[ngp_excs[i].mod]), ngp_excs[i].name);
     CHECK(excs[i] = py.PyErr_NewExceptionWithDoc(name, ngp_excs[i].doc, go_error, NULL));
   }
-  return 0;
+  return init_go_errors();
 }
 
 static int init_enums(PyObject *literal) {
@@ -1404,6 +1734,9 @@ static int init_runtime(PyObject *module) {
   xdecref(reg); xdecref(fn);
   CHECK(r);
   py.Py_DecRef(r);
+  PyObject *cbs = import_attr("gc", "callbacks"), *hook = py.PyObject_GetAttrString(module, "_nanogopy_gc");
+  CHECK(cbs && hook && !py.PyList_Append(cbs, hook));
+  py.Py_DecRef(cbs); py.Py_DecRef(hook);
 #ifndef _WIN32
   pthread_atfork(NULL, NULL, after_fork_child);
 #endif
@@ -1437,7 +1770,8 @@ static int module_exec(PyObject *module) {
       py.Py_DecRef(doc);
     }
   }
-  CHECK(!add(mods, 0, "GoError", go_error) && !add(mods, 0, "GoPanic", go_panic));
+  CHECK(!add(mods, 0, "GoError", go_error) && !add(mods, 0, "GoPanic", go_panic) &&
+        !add(mods, 0, "go_errors", go_errors));
   for (int i = 0; i < NGP_NEXCS; i++) CHECK(!add(mods, ngp_excs[i].mod, ngp_excs[i].name, excs[i]));
   for (int i = 0; i < NGP_NCLASSES; i++) CHECK(!add(mods, ngp_classes[i].mod, ngp_classes[i].name, classes[i]));
   for (int i = 0; i < NGP_NENUMS; i++) CHECK(!add(mods, ngp_enums[i].mod, ngp_enums[i].name, enums[i]));
@@ -1490,6 +1824,7 @@ static struct { uint8_t major, minor; uint16_t flags; uint32_t build, abi; } abi
 void *ngp_pymodexport(void) {
   static PySlot slots[6];
   if (load_api()) return NULL;
+  free_threaded = !!strstr(py.Py_GetVersion(), "free-threading");
   slots[0] = (PySlot){109 /* Py_mod_abi */, 2 /* static */, 0, &abi_info};
   slots[1] = (PySlot){100 /* Py_mod_name */, 2, 0, NGP_NAME};
   slots[2] = (PySlot){85 /* Py_mod_exec */, 0, 0, F(module_exec)};

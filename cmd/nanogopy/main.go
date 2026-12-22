@@ -63,7 +63,7 @@ func run(cmd string, args []string) error {
 		opts    build.Options
 		names   = fs.String("names", "snake", "Python naming style: snake or go")
 		strict  = fs.Bool("strict", false, "fail if an exported identifier cannot be bound")
-		quiet   = fs.Bool("q", false, "do not list identifiers that were skipped")
+		quiet   = fs.Bool("q", false, "do not list warnings and identifiers that were skipped")
 		free    = fs.Bool("freethreaded", false, "support free-threaded Python 3.15+")
 		broken  = fs.Bool("experimental", false, "allow targets whose modules are known not to work (musl)")
 		meta    build.Meta
@@ -137,6 +137,7 @@ func run(cmd string, args []string) error {
 		mu      sync.Mutex
 		errs    []error
 		skipped = map[bind.Skip]bool{}
+		warned  = map[string]bool{}
 		sem     = make(chan struct{}, parallel)
 	)
 	for _, t := range list {
@@ -151,6 +152,9 @@ func run(cmd string, args []string) error {
 			if err == nil {
 				for _, s := range a.Module.Skipped {
 					skipped[s] = true
+				}
+				for _, w := range a.Module.Warnings {
+					warned[w] = true
 				}
 				if *strict && len(a.Module.Skipped) > 0 {
 					return // reported below
@@ -168,6 +172,16 @@ func run(cmd string, args []string) error {
 		lines = append(lines, fmt.Sprintf("skipped %s: %s", s.Name, s.Reason))
 	}
 	sort.Strings(lines)
+	if !*quiet {
+		var ws []string
+		for w := range warned {
+			ws = append(ws, "warning: "+w)
+		}
+		sort.Strings(ws)
+		for _, w := range ws {
+			fmt.Fprintln(os.Stderr, w)
+		}
+	}
 	if !*quiet || *strict {
 		for _, l := range lines {
 			fmt.Fprintln(os.Stderr, l)

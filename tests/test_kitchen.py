@@ -4,16 +4,20 @@ import copy
 import datetime as dt
 import gc
 import inspect
+import json
 import os
+import random
 import signal
 import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
+import weakref
 
 import kitchen as top
-from kitchen import kitchen as k, shapes
+from kitchen import feed, kitchen as k, shapes
 
 DAY = dt.timedelta(days=1)
 
@@ -304,6 +308,95 @@ class Errors(unittest.TestCase):
             k.goexit_panic()
 
 
+class ErrorTranslation(unittest.TestCase):
+    @staticmethod
+    def thrower(exc):
+        def f():
+            raise exc
+        return f
+
+    def test_classes(self):
+        class Mine(k.ErrNotFound):
+            pass
+
+        for exc, want in (
+            (k.ErrNotFound("x"), ["not found"]), (Mine(), ["not found"]), (k.ErrNotFound, ["not found"]),
+            (FileNotFoundError(2, "x"), ["not exist"]), (FileExistsError(), ["exist"]),
+            (PermissionError(), ["permission"]), (TimeoutError(), ["context", "deadline"]),
+            (KeyError("x"), []), (top.GoError("not found"), []), (OSError(), []),
+        ):
+            with self.subTest(exc=exc):
+                self.assertEqual(k.classify(self.thrower(exc)), want)
+        self.assertEqual(k.classify(lambda: None), [])
+
+    def test_decorator(self):
+        translate = top.go_errors({KeyError: k.ErrNotFound, (ValueError, TypeError): TimeoutError, Exception: PermissionError})
+
+        @translate
+        def lookup(d: dict, key="a") -> int:
+            "Doc."
+            return d[key]
+
+        self.assertEqual((lookup({"a": 1}), lookup({"b": 2}, key="b")), (1, 2))
+        self.assertEqual((lookup.__name__, lookup.__doc__), ("lookup", "Doc."))
+        self.assertEqual(str(inspect.signature(lookup)), "(d: dict, key='a') -> int")
+        self.assertEqual(k.classify(lambda: lookup({})), ["not found"])
+        with self.assertRaises(k.ErrNotFound) as c:
+            lookup({})
+        self.assertEqual(str(c.exception), "KeyError: 'a'")
+        self.assertIsInstance(c.exception.__cause__, KeyError)
+        for exc, want in (
+            (ValueError(), ["context", "deadline"]), (TypeError("x"), ["context", "deadline"]),
+            (ZeroDivisionError(), ["permission"]),
+            (k.ErrNotFound(), ["not found"]),  # not caught by Exception
+        ):
+            self.assertEqual(k.classify(translate(self.thrower(exc))), want)
+        same = PermissionError(13, "kept")
+        with self.assertRaises(PermissionError) as c:
+            translate(self.thrower(same))()
+        self.assertIs(c.exception, same)
+        with self.assertRaises(KeyboardInterrupt):
+            translate(self.thrower(KeyboardInterrupt()))()
+
+    def test_decorated_methods(self):
+        class Store:
+            data = {"a": 1}
+
+            @top.go_errors({KeyError: k.ErrNotFound})
+            def get(self):
+                return self.data["b"]
+
+        self.assertEqual(k.classify(Store().get), ["not found"])
+
+    def test_decorator_checks_arguments(self):
+        for bad in ({KeyError: ValueError}, {KeyError: k.ErrNotFound()}, {"KeyError": k.ErrNotFound}, {(KeyError, 1): k.ErrNotFound}):
+            with self.assertRaisesRegex(TypeError, "go_errors"):
+                top.go_errors(bad)
+
+        async def coro():
+            pass
+
+        def gen():
+            yield
+
+        for f in (coro, gen):
+            with self.assertRaisesRegex(TypeError, "not supported"):
+                top.go_errors({KeyError: k.ErrNotFound})(f)
+
+    def test_details(self):
+        exc = json.JSONDecodeError("bad: text", "doc", 0)
+        typ, msg, tb, got = k.explain(self.thrower(exc))
+        self.assertEqual((typ, msg), ("JSONDecodeError", str(exc)))
+        self.assertIs(got, exc)
+        self.assertIn("raise exc", tb)
+        self.assertIn("bad: text", tb)
+        self.assertEqual(k.explain(self.thrower(KeyError()))[:2], ("KeyError", ""))
+        self.assertEqual(k.explain(lambda: 1), ("", "", "", None))
+        with self.assertRaises(json.JSONDecodeError) as c:
+            k.reraise(self.thrower(exc))
+        self.assertIs(c.exception, exc)
+
+
 class Callbacks(unittest.TestCase):
     def test_calls(self):
         self.assertEqual(k.apply(lambda i, s: s * i, 3), ["", "x", "xx"])
@@ -485,6 +578,15 @@ class Runtime(unittest.TestCase):
         code = "from kitchen import kitchen as k; n = k.Node(1); n.hook = print; it = k.count(9); next(it); f = k.adder(1)"
         self.assertEqual(self.python(code), 0)
 
+    def test_exit_with_goroutines(self):
+        """Goroutines keep calling Python while the interpreter shuts down."""
+        code = "from kitchen import kitchen as k; import time; k.hammer(lambda n: n, print); time.sleep(0.05)"
+        run = lambda: subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(3):
+            for p in [run() for _ in range(4)]:
+                err = p.communicate(timeout=60)[1]
+                self.assertEqual((p.returncode, err), (0, b""))
+
     def python(self, code):
         return subprocess.run([sys.executable, "-c", code], timeout=60).returncode
 
@@ -496,6 +598,365 @@ class Runtime(unittest.TestCase):
             self.assertIs(kitchen.kitchen.Point, k.Point)
         finally:
             sys.modules["kitchen"] = mod
+
+
+FREE_THREADED = "free-threading" in sys.version
+
+
+class Thing:
+    """Anything Python: callable, with attributes, and weakly referenceable."""
+
+    def __init__(self, *refs):
+        self.refs, self.calls = list(refs), 0
+
+    def __call__(self, *a):
+        self.calls += 1
+        return a[0] if a else None
+
+
+def wait_for(cond, timeout=10):
+    end = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.002)
+    return True
+
+
+def collected(ref):
+    """Go may need several collections: it sometimes sees a stale pointer."""
+    return wait_for(lambda: gc.collect() is None or ref() is None)
+
+
+class PyObjects(unittest.TestCase):
+    def test_pass_through(self):
+        for o in (Thing(), 1, "s", [1], print, k.Point(), Thing):
+            self.assertIs(k.identity(o), o)
+            self.assertIs(k.any_object(o)["o"], o)
+            self.assertIs(k.with_object(lambda x: x, o), o)
+        a, b = Thing(), Thing()
+        self.assertEqual(k.objects([a, None, b]), [a, None, b])
+        self.assertIsNone(k.identity(None))
+        self.assertIsNone(k.any_object(None)["o"])
+        self.assertEqual((k.is_none(None), k.is_none(a)), (True, False))
+        self.assertEqual((k.same_object(a, a), k.same_object(a, b), k.same_object(None, None)), (True, False, True))
+
+    def test_operations(self):
+        t = Thing(5)
+        self.assertEqual(k.attr(t, "refs"), [5])
+        k.set_attr(t, "x", {"a": [1, None]})
+        self.assertEqual(t.x, {"a": [1, None]})
+        self.assertEqual(k.call_method("a-b", "split", "-"), ["a", "b"])
+        self.assertIsNone(k.call_method([], "append", 1))
+        self.assertEqual((k.str("h\u00e9"), k.str(None), k.str(3)), ("h\u00e9", "None", "3"))
+        self.assertEqual((k.value([1, "a"]), k.value(None), k.as_int(7)), ([1, "a"], None, 7))
+        self.assertEqual(k.path_join(["a", "b"]), "a/b")
+        p = k.Point(x=4)
+        self.assertEqual(k.value(p), p)
+
+    def test_errors(self):
+        class Boom(Exception):
+            def __str__(self):
+                return "boom"
+
+        e = Boom()
+
+        def f(*a):
+            raise e
+
+        with self.assertRaises(Boom) as cm:
+            k.call_method(types.SimpleNamespace(f=f), "f")
+        self.assertIs(cm.exception, e)
+        with self.assertRaises(AttributeError):
+            k.attr(1, "nope")
+        with self.assertRaisesRegex(TypeError, "cannot convert Thing"):
+            k.value(Thing())
+        for f in (lambda: k.as_int("x"), lambda: k.as_int(None), lambda: k.attr(None, "x"), lambda: k.call_with_chan(print)):
+            self.assertRaises(top.GoError, f)
+        with self.assertRaisesRegex(TypeError, "released"):
+            k.released(Thing())
+        with self.assertRaisesRegex(TypeError, "weak reference"):
+            k.weak_get(3)
+
+    def test_kept_callbacks(self):
+        """Go stores callbacks and calls them after the call has returned."""
+
+        class Listener:
+            total = 0
+
+            def on(self, i):
+                self.total += i
+                return i * 2
+
+        li = Listener()
+        k.keep(li.on, lambda i: i + 1)  # nothing in Python refers to these any more
+        gc.collect()
+        k.collect()
+        for i in range(100):
+            self.assertEqual(k.call_kept(i), (i * 2, i + 1))
+        self.assertEqual(li.total, sum(range(100)))
+        k.keep(lambda i: 1 / 0, None)
+        with self.assertRaises(ZeroDivisionError):
+            k.call_kept(1)
+        r = weakref.ref(li)
+        k.keep(None, None)
+        del li
+        self.assertTrue(collected(r))
+
+    def test_release(self):
+        for _ in range(20):
+            t = Thing()
+            k.release_race(t)
+            r = weakref.ref(t)
+            del t
+            self.assertTrue(wait_for(lambda: r() is None))  # without any garbage collection
+
+    def test_weak(self):
+        t = Thing()
+        get = k.weak_get(t)
+        self.assertIs(get(), t)
+        r = weakref.ref(t)
+        del t
+        self.assertTrue(collected(r))
+        self.assertIsNone(get())
+
+        class C:
+            def m(self):
+                return 5
+
+        c = C()
+        get = k.weak_get(c.m)
+        gc.collect()
+        self.assertEqual(get()(), 5)
+        self.assertTrue(wait_for(lambda: k.collect() is None and gc.collect() is None or sys.getrefcount(c) <= 2))
+        del c
+        self.assertTrue(wait_for(lambda: k.collect() is None and get() is None))
+
+    def test_prompt_release(self):
+        t = Thing()
+        r = weakref.ref(t)
+        k.identity(t)
+        del t
+        k.collect()
+        # The pending release must arrive while plain Python code runs.
+        self.assertTrue(wait_for(lambda: r() is None))
+
+
+class Feed(unittest.TestCase):
+    def test_subscribe(self):
+        f, got = feed.Feed(), []
+        f.subscribe(lambda sym, price: got.append((sym, price)))
+        f.start(dt.timedelta(milliseconds=1))
+        self.assertTrue(wait_for(lambda: len(got) > 5))
+        f.subscribe(lambda sym, price: 1 / 0)
+        self.assertTrue(wait_for(lambda: len(got) > 15))
+        with self.assertRaises(ZeroDivisionError):
+            f.check()
+        f.stop()
+        self.assertEqual(got[:2], [("GO", 100.0), ("GO", 101.0)])
+
+    @unittest.skipIf(FREE_THREADED, "mixed cycles are not collected")
+    def test_listener_cycle(self):
+        class Listener:
+            def __init__(self):
+                self.n, self.feed = 0, feed.Feed()
+                self.feed.subscribe(self.on_price)
+
+            def on_price(self, sym, price):
+                self.n += 1
+
+        li = Listener()
+        r = weakref.ref(li)
+        li.feed.start(dt.timedelta(milliseconds=1))
+        stop = li.feed.stop
+        del li
+        for _ in range(5):
+            gc.collect()
+        n = r().n
+        self.assertTrue(wait_for(lambda: r().n > n + 5))  # the goroutine keeps it going
+        stop()
+        del stop
+        self.assertTrue(collected(r))
+
+    def test_poll(self):
+        class P:
+            n = 0
+
+            def update(self, n):
+                self.n += 1
+
+        p = P()
+        feed.poll(p, dt.timedelta(milliseconds=1))
+        self.assertTrue(wait_for(lambda: p.n > 5))
+        r = weakref.ref(p)
+        del p
+        self.assertTrue(collected(r))
+
+
+class Cycles(unittest.TestCase):
+    settled = Runtime.settled
+
+    def setUp(self):
+        if FREE_THREADED:
+            self.skipTest("mixed cycles are not collected on free-threaded Python")
+        self.base = self.settled()
+
+    def tearDown(self):
+        if not FREE_THREADED:
+            self.assertEqual(self.settled(), self.base)
+
+    def test_kinds(self):
+        class Sub(k.Box):
+            pass
+
+        def func_field(t):
+            b = k.Box(fn=t)
+            t.refs.append(b)
+
+        def object_field(t):
+            t.refs.append(k.Box(obj=t))
+
+        def subclass(t):
+            b = Sub(obj=t)
+            b.x = {"t": (t,)}
+            t.refs.append(b)
+
+        def closure(t):
+            t.refs.append(k.compose(t, t))
+
+        def iterator(t):
+            t.refs.append(k.count(5))
+            next(t.refs[0])
+            object_field(t)
+
+        def two(t):
+            u = Thing(k.Box(obj=t))
+            t.refs.append([{1: k.Box(fn=u)}])
+
+        def via_go(t):
+            n = k.Node(1)
+            n.next = k.Node(2)
+            n.next.hook = t
+            t.refs.append(n)
+
+        def adapter(t):
+            t.area = t.perimeter = t.name = t
+            t.refs.append(k.any_object(t))
+            t.refs.append(k.Box(obj=t))
+
+        for make in (func_field, object_field, subclass, closure, iterator, two, via_go, adapter):
+            with self.subTest(make.__name__):
+                t = Thing()
+                make(t)
+                gc.collect()
+                r = weakref.ref(t)
+                del t
+                self.assertTrue(collected(r))
+
+    def test_goroutine_keeps_cycle(self):
+        t = Thing()
+        b = k.Box(fn=t, obj=t)
+        t.refs.append(b)
+        b.start()
+        stop, r = b.stopper(), weakref.ref(t)
+        del b, t
+        for _ in range(10):
+            n = r().calls
+            gc.collect()
+            self.assertTrue(wait_for(lambda: r().calls > n + 2))
+        self.assertIs(r().refs[0].obj, r())
+        stop()
+        self.assertTrue(collected(r))
+
+    def test_random_graphs(self):
+        """Compares the collector with plain reachability."""
+        rnd, end = random.Random(1), time.monotonic() + 3
+        while time.monotonic() < end:
+            n = rnd.randint(2, 30)
+            ts, bs, out = [Thing() for _ in range(n)], [k.Box() for _ in range(n)], {}
+            for i in range(n):
+                out["b", i], out["t", i] = [], []
+                if rnd.random() < 0.8:
+                    j = rnd.randrange(n)
+                    setattr(bs[i], rnd.choice(("obj", "fn")), ts[j])
+                    out["b", i].append(("t", j))
+                for _ in range(rnd.choice((0, 1, 1, 2))):
+                    j, kind = rnd.randrange(n), rnd.choice("tbb")
+                    o = (ts if kind == "t" else bs)[j]
+                    ts[i].refs.append(rnd.choice((o, [o], {"k": (o,)})))
+                    out["t", i].append((kind, j))
+            refs = {("t", i): weakref.ref(t) for i, t in enumerate(ts)}
+            roots = [key for key in out if rnd.random() < 0.04]
+            keep = [(ts if kind == "t" else bs)[i] for kind, i in roots]
+            reach, todo = set(), roots
+            while todo:
+                key = todo.pop()
+                if key not in reach:
+                    reach.add(key)
+                    todo += out[key]
+            del ts, bs, o
+            for _ in range(2):
+                gc.collect()
+                for key in reach:  # never too early
+                    if key in refs:
+                        self.assertEqual(refs[key]()(7), 7)
+                        for x in refs[key]().refs:
+                            if isinstance(x, k.Box):
+                                x.obj, x.fn
+            x = None
+            for key in refs.keys() - reach:
+                self.assertTrue(collected(refs[key]))
+            del keep
+            for r in refs.values():
+                self.assertTrue(collected(r))
+
+    def test_threads(self):
+        errors = []
+
+        def work(seed):
+            rnd = random.Random(seed)
+            try:
+                for i in range(100):
+                    bs = [k.Box() for _ in range(4)]
+                    for b in bs:
+                        t = Thing(rnd.choice(bs))
+                        b.fn, b.obj = t, t
+                    if i % 10 == 0:
+                        gc.collect()
+                    for b in bs:
+                        assert b.fn(i) == i and isinstance(b.obj.refs[0], k.Box)
+            except BaseException as e:
+                errors.append(e)
+
+        ts = [threading.Thread(target=work, args=(s,)) for s in range(6)]
+        [t.start() for t in ts], [t.join() for t in ts]
+        self.assertEqual(errors, [])
+
+    def test_finalizer(self):
+        """__del__ may find the Go object gone, but must not crash."""
+        seen = []
+
+        class D(Thing):
+            def __del__(self):
+                try:
+                    seen.append(self.refs[0].obj is not None)
+                except ReferenceError as e:
+                    seen.append("garbage-collected" in str(e))
+
+        d = D()
+        d.refs.append(k.Box(obj=d))
+        r = weakref.ref(d)
+        del d
+        self.assertTrue(collected(r))
+        self.assertEqual(seen, [True])
+
+    def test_automatic(self):
+        """Without gc.collect(), garbage does not pile up."""
+        for _ in range(30_000):
+            t = Thing()
+            t.refs.append(k.Box(obj=t))
+        self.assertLess(top._nanogopy_live(), 25_000)
+        del t
 
 
 if __name__ == "__main__":

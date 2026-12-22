@@ -92,6 +92,29 @@ func Ok(a Celsius) Celsius     { return a }
 	}
 }
 
+func TestCallbackWarning(t *testing.T) {
+	m := load(t, `package x
+
+type T struct {
+	Bad  func(int)
+	Good func(int) error
+}
+func F(cb func())                 {}
+func G(cb func(string) error)     {}
+func H() func()                   { return nil }
+func (*T) M(n int, f func() bool) {}
+`, Options{})
+	got := strings.Join(m.Warnings, "\n")
+	for _, n := range []string{"x.F: callback cb", "x.T.M: callback f", "x.T.Bad: callback field"} {
+		if !strings.Contains(got, n) {
+			t.Errorf("no warning for %s", n)
+		}
+	}
+	if len(m.Warnings) != 3 {
+		t.Errorf("want 3 warnings, got:\n%s", got)
+	}
+}
+
 func TestGoNames(t *testing.T) {
 	m := load(t, "package x\n\ntype Mode int\nconst ModeFast Mode = 1\nconst MaxSize = 3\nfunc DoIt(fooBar int) {}\n", Options{GoNames: true})
 	if m.Funcs[0].Name != "DoIt" || m.Funcs[0].Params[0].Name != "fooBar" || m.Enums[0].Members[0].Name != "ModeFast" || m.Consts[0].Name != "MaxSize" {

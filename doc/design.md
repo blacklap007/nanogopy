@@ -20,7 +20,7 @@ $ nanogopy wheel -target all -version 1.0 ./counter  # wheels for Linux, macOS a
 | Cross-compilation first | No target Python, headers, import library or SDK is needed; `zig cc` is the only extra tool |
 | Free-threading (optional) | The same machine code also exposes the 3.15 `abi3t` entry point |
 | Low call overhead | Exactly one C→Go transition for an ordinary call |
-| Plain Go source | Bound packages import nothing from nanogopy |
+| Plain Go source | Bound packages import nothing from nanogopy, unless they want to hold arbitrary Python objects |
 
 **Non-goals for v1:** PyPy/GraalPy, subinterpreters, CPython older than 3.12, free-threaded 3.13/3.14,
 running Python from a Go program, generic Go functions, and live access to package variables.
@@ -34,6 +34,7 @@ running Python from a Go program, generic Go functions, and live access to packa
 | Cross-compile | Effectively unsupported | Same command, `-target os/arch` |
 | Glue | Generated C and Python wrappers | Fixed C runtime + descriptor tables + typed Go thunks |
 | Slices and maps | Proxy objects, one crossing per element | Converted in bulk; buffers can be borrowed without a copy |
+| Python callbacks | Valid only until the bound function returns | Can be stored and called later from any goroutine |
 | Typing | None | `.pyi` and `py.typed` always generated |
 
 Ideas taken from nanobind: the 3.12 stable-ABI floor, a vectorcall function type, descriptor-driven dispatch,
@@ -174,7 +175,8 @@ ordinary call allocates nothing in C.
 | struct `T`, `*T` | class `T` | Wraps a Go pointer; `nil` ↔ `None` |
 | Named ints/strings with constants | `IntEnum` / `StrEnum` | |
 | Interface in a bound package | class | Accepts Go objects, or Python objects with matching methods |
-| `func(...)` | callable | Both directions |
+| `func(...)` | callable | Both directions; may be stored and called later |
+| `*py.Object` | any object | A reference Go owns; see [gc.md](gc.md) |
 | `iter.Seq`, `iter.Seq2`, `<-chan T` | iterator | Results only |
 | `time.Time`, `time.Duration` | `datetime`, `timedelta` | Truncated to microseconds |
 | `any` | dynamic | Basic types, lists, dicts and bound classes |
@@ -235,8 +237,8 @@ The table entry keeps the Go value alive; deallocating the Python object release
 - Slice and map fields return **copies**: `obj.items.append(x)` does not change the Go value. This matches nanobind's converters and will be documented prominently.
 - Two wrappers of the same pointer compare equal and hash equal, but may not be the same object under `is`.
 - A class that binds `__eq__` becomes unhashable unless it also binds `__hash__`, as in Python. Special binary methods return `NotImplemented` for foreign operand types.
-- References Go holds to Python objects are given back after Go's garbage collector finds them unused, at the next call from Python.
-- Reference cycles running through both Go and Python cannot be collected.
+- Go can hold Python objects for as long as it likes. References are given back soon after Go's garbage collector finds them unused, or at once with `Release`.
+- Reference cycles running through both Go and Python are collected, except on free-threaded Python. [gc.md](gc.md) describes how.
 
 ## 9. Errors
 
@@ -244,6 +246,8 @@ The table entry keeps the Go value alive; deallocating the Python object release
 - Exported `var ErrX = errors.New(...)` values become subclasses `ErrX`, matched with `errors.Is`.
 - A panic raises `GoPanic` with the Go stack attached. A panic in a goroutine the package starts still ends the process, as it does in any Go program.
 - An exception in a Python callback becomes a Go `error` when the callback's signature has one, otherwise a panic. If it travels back to Python, the **original exception** is raised again.
+- In Go, `errors.Is(err, ErrX)` recognizes a Python exception of class `ErrX`, and the standard Go errors that correspond to `FileNotFoundError`, `FileExistsError`, `PermissionError` and `TimeoutError`. `errors.As` with a `*py.Error` gives the class name, message, traceback and exception object.
+- `go_errors`, in the top-level module, is a decorator that replaces other exceptions by ones Go recognizes: `@go_errors({KeyError: ErrNotFound})`. The original stays available as `__cause__`.
 
 ## 10. Go runtime limits
 
@@ -252,7 +256,8 @@ The table entry keeps the Go value alive; deallocating the Python object release
 | `fork()` breaks the Go runtime | Detected; later calls raise `RuntimeError` instead of hanging. Use `spawn` or `forkserver` |
 | Module cannot be unloaded | Go shared libraries stay loaded |
 | Several nanogopy modules in one process | Each has its own Go runtime and types are not shared; bind packages together instead |
-| Interpreter shutdown | Callbacks are refused once shutdown begins |
+| Interpreter shutdown | Callbacks are refused once shutdown begins; exit waits up to 2 s for those already running |
+| Go 1.26 and 1.27 can freeze for up to 60 s when many threads enter C during a collection | A timer limits this; see [gc.md](gc.md) |
 
 ## 11. Free-threading
 
@@ -260,6 +265,10 @@ Low cost because the design already avoids what breaks: no object layout, no bor
 an owned alternative exists, and shared runtime state behind locks or atomics. The module declares
 `Py_MOD_GIL_NOT_USED`. As in Go, protecting a bound object's own data from races is the package author's job;
 without the GIL those races become easier to trigger.
+
+**Limitation:** reference cycles that run through both Go and Python are never freed on free-threaded Python. Finding them
+needs a moment in which no Python thread changes references. Holding the GIL provides that; the stable ABI has no
+replacement for it, also not in 3.15. This is why the GIL build is the default. See [gc.md](gc.md#6-limits).
 
 ## 12. Evidence, risks and test plan
 
@@ -289,7 +298,8 @@ without the GIL those races become easier to trigger.
 1. Unit tests for the generator, and the ABI table check from section 4.1.
 2. One Python test suite over a feature-complete example package, on 3.12, 3.13, 3.14, 3.15 and 3.15 free-threaded.
 3. Leak, multi-thread, fork and Ctrl-C tests.
-4. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows. `linux/arm64` was tested by copying the wheels into an ARM64 virtual machine. Both musl targets fail to load.
+4. A torture suite for references between the two heaps; see [gc.md](gc.md).
+5. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows. `linux/arm64` was tested by copying the wheels into an ARM64 virtual machine. Both musl targets fail to load.
 
 ## 13. Decisions
 
