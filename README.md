@@ -39,8 +39,9 @@ Anything that cannot be exposed is listed with the reason; `-strict` turns that 
 |---|---|
 | `linux/amd64` | Tested on Python 3.12 – 3.15 and free-threaded 3.15 |
 | `windows/amd64` | Tested on Python 3.13 under Wine, not yet on real Windows |
-| `linux/arm64`, `windows/arm64`, `darwin/amd64`, `darwin/arm64` | Builds; **not yet run** |
-| `linux/amd64/musl`, `linux/arm64/musl` | Builds, but probably will not load; not part of `all` |
+| `linux/arm64` | Tested on Python 3.12, 3.14, 3.15 and free-threaded 3.15 in an emulated machine, not yet on real hardware |
+| `windows/arm64`, `darwin/amd64`, `darwin/arm64` | Builds; **not yet run** |
+| `linux/amd64/musl`, `linux/arm64/musl` | **Does not work**: musl refuses to load the module (tested on Alpine 3.25). Building it is an error without `-experimental`. On Alpine, use a glibc-based image such as `python:3.14-slim` instead |
 
 ## How Go looks from Python
 

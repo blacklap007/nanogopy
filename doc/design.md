@@ -143,8 +143,11 @@ Packages whose own cgo code uses other Apple frameworks still need a real SDK (`
 
 Targets build in parallel, with shared Go and zig caches.
 
-**musl is experimental** and not part of `-target all`. Go accesses thread-local storage in a way (`TPOFF64`/`TPREL64`
-relocations) that glibc tolerates in libraries loaded at run time but musl is expected to reject.
+**musl does not work.** It is not part of `-target all`, and building for it is an error without `-experimental`, so that
+nobody publishes a wheel that installs but cannot be imported. Go accesses thread-local storage in a way (`TPOFF64`/`TPREL64`
+relocations) that glibc tolerates in libraries loaded at run time but musl rejects. Tested on Alpine 3.25 with
+Python 3.14 and Go 1.27.1, on amd64 (musl 1.2.6) and arm64 (under QEMU): the import fails with
+`initial-exec TLS resolves to dynamic definition`. Loading the module with `LD_PRELOAD` instead crashes Python at startup; the cause was not investigated.
 
 ## 6. Call path
 
@@ -266,6 +269,7 @@ without the GIL those races become easier to trigger.
 |---|---|
 | One binary runs on every Python version | Same test suite passes on 3.12, 3.13, 3.14, 3.15 and free-threaded 3.15, `linux/amd64` |
 | Windows works | Same suite passes on `windows/amd64`, Python 3.13 under Wine; the fork and signal tests do not apply there |
+| Linux on ARM64 works | Same suite passes on `linux/arm64`, Python 3.12, 3.14, 3.15 and free-threaded 3.15, on Ubuntu 24.04 in a QEMU virtual machine |
 | Free-threaded 3.14 is refused cleanly | `ImportError` with an explanation |
 | No leaks | Live Go objects return to the starting count after 200 rounds of mixed use |
 | Cross-compilation from one host | All 8 targets build without target Python, headers or SDK, including `net/http` on macOS |
@@ -277,8 +281,7 @@ without the GIL those races become easier to trigger.
 
 | Gap | Consequence |
 |---|---|
-| `linux/arm64`, `windows/arm64` and macOS binaries have never been run; `windows/amd64` has not run on real Windows | They link and export the right entry points; treat as unproven until tested |
-| musl binaries have never been run | Expected to fail to load, see section 5 |
+| `windows/arm64` and macOS binaries have never been run; `windows/amd64` has not run on real Windows, nor `linux/arm64` on real hardware | They link and export the right entry points; treat those never run as unproven until tested |
 | No comparison with gopy | The README gives absolute numbers only |
 
 ### Tests
@@ -286,7 +289,7 @@ without the GIL those races become easier to trigger.
 1. Unit tests for the generator, and the ABI table check from section 4.1.
 2. One Python test suite over a feature-complete example package, on 3.12, 3.13, 3.14, 3.15 and 3.15 free-threaded.
 3. Leak, multi-thread, fork and Ctrl-C tests.
-4. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows; arm64 and musl still need a system root with the matching loader and C library.
+4. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows. `linux/arm64` was tested by copying the wheels into an ARM64 virtual machine. Both musl targets fail to load.
 
 ## 13. Decisions
 

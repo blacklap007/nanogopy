@@ -15,10 +15,10 @@ type Target struct {
 	OS, Arch, Libc string
 	Zig            string // zig target triple
 	Wheel          string // wheel platform tag
-	Note           string // why the target is not part of "all"
+	Note           string // why the target needs -experimental and is not part of "all"
 }
 
-const musl = "experimental: Go uses a thread-local storage model that musl may refuse to load at run time"
+const musl = "experimental: importing the module fails on current Alpine, because musl refuses to load Go's thread-local storage model"
 
 var Targets = []Target{
 	{"linux", "amd64", "gnu", "x86_64-linux-gnu.2.17", "manylinux_2_17_x86_64", ""},
@@ -90,6 +90,16 @@ func ParseTargets(s string) ([]Target, error) {
 		}
 	}
 	return out, nil
+}
+
+// CheckTargets rejects targets whose modules are known not to work.
+func CheckTargets(list []Target) error {
+	for _, t := range list {
+		if t.Note != "" {
+			return fmt.Errorf("%s is %s; use -experimental to build it anyway", t, t.Note)
+		}
+	}
+	return nil
 }
 
 // zig returns the command that runs zig, or nil.

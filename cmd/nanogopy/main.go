@@ -65,6 +65,7 @@ func run(cmd string, args []string) error {
 		strict  = fs.Bool("strict", false, "fail if an exported identifier cannot be bound")
 		quiet   = fs.Bool("q", false, "do not list identifiers that were skipped")
 		free    = fs.Bool("freethreaded", false, "support free-threaded Python 3.15+")
+		broken  = fs.Bool("experimental", false, "allow targets whose modules are known not to work (musl)")
 		meta    build.Meta
 		out     string
 		targets string
@@ -102,6 +103,11 @@ func run(cmd string, args []string) error {
 	}
 	if cmd == "build" && len(list) != 1 {
 		return errors.New("build takes a single target; use \"nanogopy wheel\" for several")
+	}
+	if !*broken {
+		if err := build.CheckTargets(list); err != nil {
+			return err
+		}
 	}
 	for _, t := range list {
 		if t.Note != "" {

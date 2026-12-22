@@ -14,6 +14,18 @@ func TestParseTargets(t *testing.T) {
 	if _, err := ParseTargets("plan9/amd64"); err == nil {
 		t.Error("unknown target accepted")
 	}
+	if err := CheckTargets(all); err != nil {
+		t.Error(err)
+	}
+	for _, name := range []string{"linux/amd64/musl", "linux/amd64,linux/arm64/musl"} {
+		list, err := ParseTargets(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if CheckTargets(list) == nil {
+			t.Errorf("%s accepted without -experimental", name)
+		}
+	}
 }
 
 func TestMeta(t *testing.T) {
