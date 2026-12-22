@@ -4,7 +4,7 @@ Status: **implemented**, with the limits listed in [section 12](#12-evidence-ris
 
 ## 1. Summary
 
-`nanogopy` turns an ordinary Go package into a Python extension module. It is a successor to
+`nanogopy` turns an ordinary Go package into a Python extension module. It is an alternative to
 [gopy](https://github.com/go-python/gopy) and follows the architecture of
 [nanobind](https://github.com/wjakob/nanobind): a small shared runtime driven by compact data
 descriptors, instead of large amounts of generated glue.

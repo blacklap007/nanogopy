@@ -8,8 +8,8 @@ nanogopy turns a Go package into a Python extension module.
 - **Callbacks that last.** Go can store Python functions and objects and use them later, from any goroutine.
 - **Typed.** Every module comes with `.pyi` stubs.
 
-It follows [gopy](https://github.com/go-python/gopy) in what it does and
-[nanobind](https://github.com/wjakob/nanobind) in how. See [doc/design.md](doc/design.md) for the design.
+It is an alternative to [gopy](https://github.com/go-python/gopy), inspired by
+[nanobind](https://github.com/wjakob/nanobind). See [doc/design.md](doc/design.md) for the design.
 
 ## Quick start
 
@@ -17,8 +17,14 @@ You need Go 1.26 or later to build the tool, and Go 1.24 or later to build modul
 Wheels and other platforms use zig: `pip install ziglang`.
 
 ```console
-$ go build -o nanogopy ./cmd/nanogopy
-$ ./nanogopy build ./examples/counter
+$ go install github.com/blacklap007/nanogopy/cmd/nanogopy@latest
+```
+
+This puts `nanogopy` into `$(go env GOPATH)/bin`, which should be in your `PATH`. To try it with an example from this repository:
+
+```console
+$ git clone https://github.com/blacklap007/nanogopy && cd nanogopy
+$ nanogopy build ./examples/counter
 $ python3 -c "import counter; c = counter.Counter(step=2); print(c.add(), c.add())"
 2 4
 ```
@@ -26,9 +32,9 @@ $ python3 -c "import counter; c = counter.Counter(step=2); print(c.add(), c.add(
 Build wheels:
 
 ```console
-$ ./nanogopy wheel -version 1.0 ./examples/counter                 # this platform
-$ ./nanogopy wheel -version 1.0 -target all ./examples/counter     # every supported platform
-$ ./nanogopy wheel -version 1.0 -target linux/arm64,windows/amd64 -freethreaded ./examples/counter
+$ nanogopy wheel -version 1.0 ./examples/counter                 # this platform
+$ nanogopy wheel -version 1.0 -target all ./examples/counter     # every supported platform
+$ nanogopy wheel -version 1.0 -target linux/arm64,windows/amd64 -freethreaded ./examples/counter
 ```
 
 Run `nanogopy` inside your Go module. Several packages can be given; each becomes a submodule.
