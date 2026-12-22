@@ -51,3 +51,15 @@ func Unwrap(o *Object) Ref {
 	}
 	return o.ref
 }
+
+// Enter is GoSubscription.__enter__.
+func Enter(s *Subscription) *Subscription { return s }
+
+// Exit is GoSubscription.__exit__. An exception of the with block takes
+// precedence over one of the callback.
+func Exit(s *Subscription, typ, _, _ *Object) error {
+	if err := s.Close(); typ == nil {
+		return err
+	}
+	return nil
+}

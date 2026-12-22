@@ -261,3 +261,59 @@ func TestCString(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestSubscription(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := "module example.com/x\n\ngo 1.26.0\n\nrequire github.com/blacklap007/nanogopy v0.0.0\n\nreplace github.com/blacklap007/nanogopy => " + root + "\n"
+	src := `package a
+
+import "github.com/blacklap007/nanogopy/py"
+
+type T struct{}
+type GoSubscription struct{}
+
+//py:default full="block"
+func (T) Watch(f func(int) error, full py.Full) *py.Subscription { return nil }
+func Stop(s *py.Subscription)                                     {}
+func Value(s py.Subscription)                                     {}
+func Queue() *py.Queue[int]                                       { return nil }
+
+//py:default full="blok"
+func Typo(full py.Full) {}
+`
+	files := map[string]string{"go.mod": mod, "a/x.go": src, "b/x.go": "package b\n\nfunc F() {}\n"}
+	for _, patterns := range [][]string{{"./a"}, {"./a", "./b"}} {
+		m, err := loadFiles(t, files, Options{Name: "mine", Patterns: patterns})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := m.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		skipped := fmt.Sprint(m.Skipped)
+		for _, s := range []string{"use *py.Subscription", "that its method Subscription returns", "must be one of", "reserved by nanogopy"} {
+			if !strings.Contains(skipped, s) {
+				t.Errorf("not reported: %s\n%s", s, skipped)
+			}
+		}
+		top, a := g.Stubs[""], g.Stubs[""]
+		if len(patterns) > 1 {
+			a = g.Stubs["a"]
+			if !strings.Contains(a, "from . import GoSubscription") || strings.Contains(g.Stubs["b"], "GoSubscription") {
+				t.Errorf("imports in stubs:\n%s\n%s", a, g.Stubs["b"])
+			}
+		}
+		if strings.Count(top, "class GoSubscription:") != 1 ||
+			!strings.Contains(a, `def watch(self, f: _Callable[[int], None | _Awaitable[None]] | None, full: _Literal["block", "drop_oldest", "drop_newest"] = "block") -> GoSubscription: ...`) ||
+			!strings.Contains(a, "def stop(s: GoSubscription | None) -> None: ...") {
+			t.Errorf("stubs:\n%s\n%s", top, a)
+		}
+	}
+	if m := load(t, "package x\n\nfunc Open() {}\n", Options{}); m.Sub != nil || strings.Contains(fmt.Sprint(m.stubs()), "GoSubscription") {
+		t.Error("GoSubscription although it is not used")
+	}
+}

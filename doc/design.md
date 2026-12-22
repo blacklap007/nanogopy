@@ -177,6 +177,7 @@ ordinary call allocates nothing in C.
 | Interface in a bound package | class | Accepts Go objects, or Python objects with matching methods |
 | `func(...)` | callable, also `async def` | Both directions; may be stored and called later |
 | `*py.Object` | any object | A reference Go owns; see [gc.md](gc.md) |
+| `*py.Subscription` | `GoSubscription` | A callback with a bounded queue; see [queue.md](queue.md) |
 | `iter.Seq`, `iter.Seq2`, `<-chan T` | iterator | Results only |
 | `time.Time`, `time.Duration` | `datetime`, `timedelta` | Truncated to microseconds |
 | `any` | dynamic | Basic types, lists, dicts and bound classes |

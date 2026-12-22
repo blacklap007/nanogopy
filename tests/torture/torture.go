@@ -269,6 +269,25 @@ func Many(o *py.Object, n int) []*py.Object {
 
 func GC() { runtime.GC() }
 
+// Flood sends numbers from several goroutines as fast as it can, until the
+// queue is closed. Each number is the sender's times 1<<32, plus 1, 2, 3...
+func Flood(f func(int) error, senders, size int, full py.Full) *py.Subscription {
+	q := py.NewQueue(size, full, f)
+	for s := range senders {
+		go func() {
+			for i := s<<32 + 1; ; i++ {
+				q.Send(i)
+				select {
+				case <-q.Done():
+					return
+				default:
+				}
+			}
+		}()
+	}
+	return q.Subscription()
+}
+
 // Relay passes n through f after a while, from another goroutine.
 //
 //py:async

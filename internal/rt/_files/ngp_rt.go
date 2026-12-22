@@ -373,6 +373,9 @@ func (c *call) recover() {
 	case convError:
 		c.status = C.NGP_TYPEERR
 		c.str(string(r))
+	case interface{ ValueError() string }: // from package py
+		c.status = C.NGP_VALUEERR
+		c.str(r.ValueError())
 	default:
 		if stack == nil {
 			stack = debug.Stack()

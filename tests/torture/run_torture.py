@@ -451,6 +451,62 @@ def coroutines():
 
 
 @scenario
+def queues():
+    """Sources that are too fast, with callbacks that fail, close, or die."""
+    total = [0] * 4
+
+    def work(seed):
+        rnd = random.Random(seed + OPTS["seed"])
+        for _ in seconds():
+            full = rnd.choice(["block", "drop_oldest", "drop_newest"])
+            node, last, end = Node(), {}, rnd.randrange(1, 300)
+            how = rnd.choice(["raise", "inside", "outside", "with"])
+            done = threading.Event()
+
+            def on_event(x, node=node, last=last, end=end, how=how, done=done):
+                node.touch()
+                s, i = x >> 32, x & 0xFFFFFFFF
+                assert i > last.get(s, 0), (s, i, last)
+                assert full != "block" or i == last.get(s, 0) + 1, "lost an event"
+                last[s] = i
+                last["n"] = n = last.get("n", 0) + 1
+                if n >= end:
+                    done.set()
+                    if how == "raise":
+                        raise KeyError(n)
+                    if how == "inside":
+                        for sub in node.refs:
+                            sub.close()
+
+            sub = torture.flood(on_event, rnd.randrange(1, 4), rnd.choice([1, 2, 100]), full)
+            node.refs.append(sub)  # node -> sub -> Go -> on_event -> node
+            assert done.wait(60), "no events"
+            try:
+                if how == "with":
+                    with sub:
+                        pass
+                else:  # also after "inside", which may have been too early to know sub
+                    until(lambda: how != "raise" or failed(sub), "no exception")
+                    sub.close()
+            except KeyError:
+                assert how == "raise"
+            else:
+                assert how != "raise"
+            assert full != "block" or sub.dropped == 0
+            total[seed] += last["n"]
+
+    def failed(sub):
+        try:
+            sub.check()
+        except KeyError:
+            return True
+
+    run_threads(4, work)
+    print("   ", sum(total), "events", end="")
+    all_freed()
+
+
+@scenario
 def exits():
     """Interpreter exit in the middle of everything."""
     code = (

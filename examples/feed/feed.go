@@ -3,6 +3,7 @@
 package feed
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -32,6 +33,34 @@ func (f *Feed) Subscribe(cb func(symbol string, price float64) error) int {
 	return f.next
 }
 
+// Watch is like Subscribe, but a slow callback does not hold up the feed and
+// the other subscribers: prices wait in a queue. The caller chooses its size
+// and what happens when it is full.
+//
+//py:default size=256, full="drop_oldest"
+func (f *Feed) Watch(cb func(symbol string, price float64) error, size int, full py.Full) (*py.Subscription, error) {
+	if cb == nil { // None; NewQueue sees only the function around it
+		return nil, errors.New("a callback is required")
+	}
+	type tick struct {
+		symbol string
+		price  float64
+	}
+	q := py.NewQueue(size, full, func(t tick) error { return cb(t.symbol, t.price) })
+	f.Subscribe(func(symbol string, price float64) error {
+		q.Send(tick{symbol, price})
+		select {
+		case <-q.Done():
+			return errClosed // removes this subscriber
+		default:
+			return nil
+		}
+	})
+	return q.Subscription(), nil
+}
+
+var errClosed = errors.New("closed")
+
 func (f *Feed) Unsubscribe(id int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -57,12 +86,13 @@ func (f *Feed) run(every time.Duration, stop chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			f.send("GO", price)
+			f.Publish("GO", price)
 		}
 	}
 }
 
-func (f *Feed) send(symbol string, price float64) {
+// Publish sends one price to all subscribers.
+func (f *Feed) Publish(symbol string, price float64) {
 	// Copy the list: callbacks may call Subscribe, Unsubscribe or Stop.
 	f.mu.Lock()
 	subs := make(map[int]func(string, float64) error, len(f.subs))
@@ -73,7 +103,9 @@ func (f *Feed) send(symbol string, price float64) {
 	for id, cb := range subs {
 		if err := cb(symbol, price); err != nil {
 			f.mu.Lock()
-			f.err = err
+			if err != errClosed {
+				f.err = err
+			}
 			delete(f.subs, id)
 			f.mu.Unlock()
 		}

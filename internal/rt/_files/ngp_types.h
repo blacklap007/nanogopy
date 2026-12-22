@@ -48,7 +48,7 @@ struct ngp_func {
   const ngp_type *ret;          // NULL: returns None
   PyObject **defaults;          // filled at import
 };
-typedef struct { const char *name, *doc; int32_t get, set, cls; const ngp_type *type; } ngp_field;
+typedef struct { const char *name, *doc; int32_t get, set, cls; /* set is -1 if read-only */ const ngp_type *type; } ngp_field;
 typedef struct {
   const char *name, *doc;
   int32_t mod, nfields, nbases;

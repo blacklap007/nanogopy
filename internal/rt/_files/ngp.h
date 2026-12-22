@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 // Result status of a Go call.
-enum { NGP_OK, NGP_ERROR, NGP_PANIC, NGP_PYEXC, NGP_TYPEERR, NGP_STOP };
+enum { NGP_OK, NGP_ERROR, NGP_PANIC, NGP_PYEXC, NGP_TYPEERR, NGP_STOP, NGP_VALUEERR };
 
 // One C->Go call. `in` holds encoded arguments, `out` receives the reply.
 typedef struct {

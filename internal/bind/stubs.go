@@ -59,6 +59,9 @@ func (s *stubGen) typ(t *Type, d direction) string {
 	case KComplex:
 		return s.builtin("complex")
 	case KStr:
+		if isNamed(t.Go, pyPath, "Full") {
+			return s.from("typing", "Literal") + `["` + strings.Join(fullValues, `", "`) + `"]`
+		}
 		return s.builtin("str")
 	case KBytes:
 		if d == decode {
@@ -89,6 +92,15 @@ func (s *stubGen) typ(t *Type, d direction) string {
 		}
 		return n + "[" + s.typ(t.Key, d) + ", " + s.typ(t.Elem, d) + "]"
 	case KClass:
+		if t.Class == s.m.Sub {
+			if s.pkg.Index > 0 {
+				s.imports["from . import "+subName] = true
+			}
+			if d == encode {
+				return subName // never None, unless there is also an error
+			}
+			return subName + " | None"
+		}
 		n := s.ref(t.Class.Pkg, t.Class.Name)
 		if t.Nilable {
 			n += " | None"
@@ -205,6 +217,9 @@ func (m *Module) stubs() map[string]string {
 		out[p.PyName] = m.stub(p, false)
 	}
 	b.WriteString(importCallable + "\n" + importMapping + "\n\n" + m.allStub(nil) + errorStubs)
+	if m.Sub != nil {
+		b.WriteString(subStub)
+	}
 	out[""] = b.String()
 	return out
 }
@@ -212,6 +227,21 @@ func (m *Module) stubs() map[string]string {
 const errorStubs = "class GoError(RuntimeError): ...\nclass GoPanic(GoError):\n    stack: str\n" +
 	"def go_errors[**P, R](mapping: _Mapping[type[BaseException] | tuple[type[BaseException], ...], type[Exception]], /)" +
 	" -> _Callable[[_Callable[P, R]], _Callable[P, R]]: ...\n"
+
+var subStub = "class " + subName + ":\n" + docstring("    ", subDoc) + `    @property
+    def dropped(self) -> int:
+        """How many events were lost because the queue was full."""
+    def check(self) -> None:
+        """Raise the exception of the callback that ended the subscription, if any."""
+    def close(self) -> None:
+        """End the subscription, discard waiting events, and do the same as check().
+
+        A callback that is running now is not interrupted.
+        """
+    def __enter__(self) -> GoSubscription: ...
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None: ...
+`
+
 const importCallable = "from collections.abc import Callable as _Callable"
 const importMapping = "from collections.abc import Mapping as _Mapping"
 
@@ -247,6 +277,9 @@ func (m *Module) stub(p *Pkg, top bool) string {
 	if top {
 		s.imports[importCallable], s.imports[importMapping] = true, true
 		b.WriteString(errorStubs)
+		if m.Sub != nil {
+			b.WriteString(subStub)
+		}
 	} else {
 		s.imports["from . import GoError"] = true
 	}

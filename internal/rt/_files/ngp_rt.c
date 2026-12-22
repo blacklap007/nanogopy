@@ -955,7 +955,7 @@ static void raise_reply(ngp_frame *f) {
     else xdecref(exc);
     xdecref(stack);
   } else {
-    PyObject *cls = f->status == NGP_TYPEERR ? PyExc_TypeError : f->errcls >= 0 ? excs[f->errcls] : go_error;
+    PyObject *cls = f->status == NGP_TYPEERR ? PyExc_TypeError : f->status == NGP_VALUEERR ? PyExc_ValueError : f->errcls >= 0 ? excs[f->errcls] : go_error;
     py.PyErr_SetObject(cls, msg);
   }
   py.Py_DecRef(msg);
@@ -1856,7 +1856,7 @@ static int init_types(PyObject *literal) {
     CHECK(gs);
     for (int j = 0; j < c->nfields; j++) {
       const ngp_field *f = &c->fields[j];
-      gs[j] = (PyGetSetDef){f->name, field_get, field_set, f->doc, (void *)f};
+      gs[j] = (PyGetSetDef){f->name, field_get, f->set < 0 ? NULL : field_set, f->doc, (void *)f};
     }
     int nb = c->nbases ? c->nbases : 1;
     PyObject *bases = py.PyTuple_New(nb);

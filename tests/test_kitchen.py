@@ -1,5 +1,6 @@
 """Feature tests, run by internal/e2e on every available interpreter."""
 import array
+import asyncio
 import copy
 import datetime as dt
 import gc
@@ -793,6 +794,138 @@ class Feed(unittest.TestCase):
         self.assertTrue(wait_for(lambda: r().n > n + 5))  # the goroutine keeps it going
         stop()
         del stop
+        self.assertTrue(collected(r))
+
+    def test_queue_full(self):
+        for full, want in ("drop_oldest", [0, 8, 9]), ("drop_newest", [0, 1, 2]):
+            f, got, go, started = feed.Feed(), [], threading.Event(), threading.Event()
+
+            def slow(sym, price):
+                started.set()
+                go.wait(20)
+                got.append(price)
+
+            sub = f.watch(slow, size=2, full=full)
+            f.publish("A", 0)
+            self.assertTrue(started.wait(20))  # 0 is in progress
+            for i in range(1, 10):
+                f.publish("A", i)
+            self.assertEqual(sub.dropped, 7)
+            go.set()
+            self.assertTrue(wait_for(lambda: len(got) == 3))
+            self.assertEqual(got, want)
+            sub.close()
+            f.publish("A", 99)
+            self.assertEqual(len(got), 3)
+
+    def test_queue_block(self):
+        f, got = feed.Feed(), []
+        with f.watch(lambda sym, price: got.append(price), 1, "block") as sub:
+            self.assertIsInstance(sub, top.GoSubscription)
+            for i in range(300):
+                f.publish("A", i)
+            self.assertTrue(wait_for(lambda: len(got) == 300))
+        self.assertEqual(got, list(range(300)))
+        self.assertEqual(sub.dropped, 0)
+
+    def test_queue_exceptions(self):
+        def fail(sym, price):
+            raise KeyError(price)
+
+        def failed():
+            f = feed.Feed()
+            sub = f.watch(fail)
+            sub.check()
+            f.publish("A", 1)
+            self.assertTrue(wait_for(lambda: raises(sub.check)))
+            f.publish("A", 2)
+            f.check()  # not an error of the feed itself
+            return sub
+
+        def raises(fn):
+            try:
+                fn()
+            except KeyError:
+                return True
+
+        with self.assertRaises(KeyError) as e:
+            failed().close()
+        self.assertEqual(e.exception.args, (1.0,))
+        with self.assertRaises(KeyError):
+            with failed():
+                pass
+        with self.assertRaises(ZeroDivisionError):  # not replaced by the KeyError
+            with failed():
+                1 / 0
+
+    def test_queue_arguments(self):
+        f = feed.Feed()
+        for args in (print, 0), (print, -5), (print, 1, "drop"):
+            with self.assertRaises(ValueError):
+                f.watch(*args)
+        with self.assertRaises(TypeError):
+            f.watch(print, full=1)
+        with self.assertRaises(top.GoError):
+            f.watch(None)
+        sub = f.watch(print, 10**15)
+        with self.assertRaises(AttributeError):
+            sub.dropped = 1
+        with self.assertRaises(TypeError):
+            top.GoSubscription().close()
+        self.assertIn("lost", top.GoSubscription.dropped.__doc__)
+        self.assertEqual(str(inspect.signature(feed.Feed.watch)), "(self, /, cb, size=256, full='drop_oldest')")
+
+    def test_queue_from_callback(self):
+        f, got = feed.Feed(), []
+
+        def once(sym, price):
+            got.append(price)
+            f.publish("A", price + 1)
+            sub.close()
+
+        sub = f.watch(once)
+        f.publish("A", 1)
+        self.assertTrue(wait_for(lambda: got))
+        time.sleep(0.02)
+        self.assertEqual(got, [1])
+
+    def test_queue_async_callback(self):
+        async def main():
+            f, got = feed.Feed(), []
+
+            async def slow(sym, price):
+                await asyncio.sleep(0.001)
+                got.append(price)
+                if price == 19:
+                    raise KeyError(price)
+
+            with self.assertRaises(KeyError):
+                with f.watch(slow) as sub:
+                    for i in range(20):
+                        f.publish("A", i)
+                    while len(got) < 20:
+                        await asyncio.sleep(0.001)
+                    await asyncio.sleep(0.05)
+            self.assertEqual(got, list(range(20)))
+
+        asyncio.run(asyncio.wait_for(main(), 60))
+
+    def test_queue_forgotten(self):
+        class Listener:
+            def __init__(self):
+                self.n, self.feed = 0, feed.Feed()
+                self.sub = self.feed.watch(self.on_price)
+                self.feed.publish("A", 1)
+
+            def on_price(self, sym, price):
+                self.n += 1
+
+        li = Listener()
+        self.assertTrue(wait_for(lambda: li.n == 1))
+        r = weakref.ref(li)
+        if FREE_THREADED:
+            li.sub.close()  # breaks the cycle
+        del li
         self.assertTrue(collected(r))
 
     def test_poll(self):

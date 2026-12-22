@@ -44,7 +44,8 @@ type Module struct {
 	Funcs    []*Func
 	Skipped  []Skip
 	Warnings []string
-	UsesPy   bool // some package imports package py
+	UsesPy   bool   // some package imports package py
+	Sub      *Class // for *py.Subscription; nil if not used
 	opts     Options
 	mainPath string
 	classOf  map[*types.TypeName]*Class
@@ -86,6 +87,7 @@ type Class struct {
 type Field struct {
 	Name, Doc, GoName string
 	Type              *Type
+	ReadOnly          bool // GoName is a method
 }
 
 type Method struct {
@@ -145,6 +147,7 @@ type Func struct {
 	Class     *Class
 	HoldGIL   bool
 	NoPin     bool
+	Helper    bool // Go is a function of package py that takes the receiver
 	Async     bool // Python awaits it, or iterates over it with async for
 	Closure   *Type
 	Thunk     int
@@ -196,7 +199,7 @@ func Load(opts Options) (*Module, error) {
 			m.RootDir, m.mainPath = p.Module.Dir, p.Module.Path
 		}
 		m.UsesPy = m.UsesPy || p.Imports[pyPath] != nil || importsPy(p.Types, map[*types.Package]bool{})
-		pk := &Pkg{Types: p.Types, PyName: safe(p.Name), Index: len(m.Pkgs), names: map[string]string{"GoError": "", "GoPanic": "", "go_errors": ""}}
+		pk := &Pkg{Types: p.Types, PyName: safe(p.Name), Index: len(m.Pkgs), names: reservedNames()}
 		m.bound[p.Types] = pk
 		m.Pkgs = append(m.Pkgs, pk)
 		for _, f := range p.Syntax {
@@ -378,9 +381,12 @@ func (m *Module) starNames(p *Pkg) []string {
 		for _, sub := range m.Pkgs {
 			add(sub.PyName)
 		}
-		p = &Pkg{names: map[string]string{"GoError": "", "GoPanic": "", "go_errors": ""}}
+		p = &Pkg{names: reservedNames()}
 	}
 	for n, goName := range p.names {
+		if n == subName && goName == "" && m.Sub == nil {
+			continue
+		}
 		if goName != "" || p.Index == 0 { // submodules do not have nanogopy's own names
 			add(n)
 		}
@@ -389,6 +395,53 @@ func (m *Module) starNames(p *Pkg) []string {
 		return nil
 	}
 	return slices.AppendSeq([]string{}, slices.Values(slices.Sorted(maps.Keys(names))))
+}
+
+// subName is the Python class for *py.Subscription.
+const subName = "GoSubscription"
+
+// reservedNames are those that nanogopy itself puts in the top-level module.
+func reservedNames() map[string]string {
+	return map[string]string{"GoError": "", "GoPanic": "", "go_errors": "", subName: ""}
+}
+
+// subscription returns the type for *py.Subscription.
+func (m *Module) subscription(t *types.Pointer) *Type {
+	if m.Sub == nil {
+		obj := types.Unalias(t.Elem()).(*types.Named).Obj()
+		m.UsesPy = true
+		m.Sub = &Class{Obj: obj, Name: subName, Doc: subDoc, Pkg: &Pkg{Types: obj.Pkg()}, Index: len(m.Classes)}
+		m.Classes = append(m.Classes, m.Sub)
+	}
+	return &Type{Kind: KClass, Go: t, Class: m.Sub, Nilable: true}
+}
+
+const subDoc = "The connection between a callback and a Go source of events.\n\nLeaving a with block closes it."
+
+// addSubMembers gives GoSubscription its attributes. Keep in sync with subStub.
+func (m *Module) addSubMembers() {
+	c := m.Sub
+	self, err := m.classify(types.NewPointer(c.Obj.Type()))
+	if err != nil {
+		panic(err)
+	}
+	c.Fields = []*Field{{Name: "dropped", GoName: "Dropped", Type: m.mustBasic(types.Typ[types.Int]), ReadOnly: true,
+		Doc: "How many events were lost because the queue was full."}}
+	var exc []Param
+	for _, n := range []string{"exc_type", "exc", "traceback"} {
+		obj := types.NewPointer(c.Pkg.Types.Scope().Lookup("Object").Type())
+		exc = append(exc, Param{Name: n, Type: m.mustBasic(obj)})
+	}
+	for _, f := range []*Func{
+		{Name: "check", Go: "Err", Sig: &Sig{Err: true}, Doc: "Raise the exception of the callback that ended the subscription, if any."},
+		{Name: "close", Go: "Close", Sig: &Sig{Err: true}, Doc: "End the subscription, discard waiting events, and do the same as check().\n\n" +
+			"A callback that is running now is not interrupted."},
+		{Name: "__enter__", Go: "Enter", Helper: true, Sig: &Sig{Results: []*Type{self}}},
+		{Name: "__exit__", Go: "Exit", Helper: true, Sig: &Sig{Params: exc, Err: true}},
+	} {
+		f.Kind, f.Class, f.Pkg = KindMethod, c, c.Pkg
+		m.Funcs = append(m.Funcs, f)
+	}
 }
 
 func qual(p *Pkg, o types.Object) string { return p.Types.Name() + "." + o.Name() }
@@ -588,8 +641,13 @@ func (m *Module) collectMembers() {
 			}
 		}
 	}
-	for _, c := range m.Classes {
-		m.addMembers(c)
+	for _, c := range slices.Clone(m.Classes) { // without a Sub that is added meanwhile
+		if c != m.Sub {
+			m.addMembers(c)
+		}
+	}
+	if m.Sub != nil {
+		m.addSubMembers()
 	}
 }
 
@@ -693,6 +751,9 @@ func (m *Module) finishFunc(f *Func, o types.Object, sig *types.Signature, label
 					return bad("//py:default: no parameter matches %q", strings.TrimSpace(kv))
 				}
 				p.Default = strings.TrimSpace(v)
+				if isNamed(p.Type.Go, pyPath, "Full") && !slices.Contains(fullValues, strings.Trim(p.Default, `"'`)) {
+					return bad("//py:default: %s must be one of %q", p.Name, fullValues)
+				}
 			}
 		case "borrow", "inout":
 			for _, n := range strings.FieldsFunc(val, func(r rune) bool { return r == ' ' || r == ',' }) {

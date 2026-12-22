@@ -299,11 +299,17 @@ func (g *goGen) addThunk(f *Func) {
 		if f.Class.Iface != nil {
 			callee = "(*x)." + f.Go
 		}
+		if f.Helper {
+			callee = g.alias(f.Pkg.Types) + "." + f.Go
+		}
 	case KindClosure:
 		fmt.Fprintf(&b, "x := *(*%s)(c.handle())\n", g.typ(f.Closure.Go))
 		callee = "x"
 	}
 	var args []string
+	if f.Helper {
+		args = append(args, "x")
+	}
 	if f.Ctx {
 		args = append(args, "ctx")
 	}
@@ -375,6 +381,11 @@ func (g *goGen) generate() (string, map[*Field]fieldThunks, error) {
 		for _, f := range c.Fields {
 			recv := fmt.Sprintf("x := (*%s)(c.handle())\n", g.typ(c.Obj.Type()))
 			get := g.thunk("")
+			if f.ReadOnly {
+				g.thunks[get] = recv + "v := x." + f.GoName + "()\n" + g.enc(f.Type, "c", "v")
+				fields[f] = fieldThunks{get, -1}
+				continue
+			}
 			g.thunks[get] = recv + g.enc(f.Type, "c", "x."+f.GoName)
 			set := g.thunk("")
 			g.thunks[set] = recv + fmt.Sprintf("x.%s = %s\n", f.GoName, g.dec(f.Type, "c"))

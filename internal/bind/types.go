@@ -38,6 +38,9 @@ const (
 
 const pyPath = "github.com/blacklap007/nanogopy/py"
 
+// fullValues are the constants of type py.Full.
+var fullValues = []string{"block", "drop_oldest", "drop_newest"}
+
 var kindNames = [...]string{"K_BOOL", "K_INT", "K_UINT", "K_FLOAT", "K_COMPLEX", "K_STR", "K_BYTES", "K_SLICE",
 	"K_ARRAY", "K_MAP", "K_CLASS", "K_IFACE", "K_ENUM", "K_FUNC", "K_ITER", "K_TIME", "K_DURATION", "K_ANY", "K_OPT",
 	"K_TUPLE", "K_MEMVIEW", "K_BORROW", "K_INOUT", "K_OBJECT"}
@@ -261,6 +264,10 @@ func (m *Module) classifyNew(t types.Type) (*Type, error) {
 			return unsupported("the type is in an internal package")
 		case o.Pkg().Path() == pyPath && o.Name() == "Object":
 			return unsupported("use *py.Object")
+		case o.Pkg().Path() == pyPath && o.Name() == "Subscription":
+			return unsupported("use *py.Subscription")
+		case o.Pkg().Path() == pyPath && o.Name() == "Queue":
+			return unsupported("use the *py.Subscription that its method Subscription returns")
 		}
 		if c := m.classOf[o]; c != nil {
 			if c.Iface != nil {
@@ -291,6 +298,9 @@ func (m *Module) classifyNew(t types.Type) (*Type, error) {
 		if isNamed(u.Elem(), pyPath, "Object") {
 			m.UsesPy = true
 			return &Type{Kind: KObject, Go: t}, nil
+		}
+		if isNamed(u.Elem(), pyPath, "Subscription") {
+			return m.subscription(u), nil
 		}
 		e, err := m.classify(u.Elem())
 		if err != nil {

@@ -65,6 +65,7 @@ Anything that cannot be exposed is listed with the reason; `-strict` turns that 
 | interfaces | classes; Python objects with the same methods are accepted |
 | `func` values | callables, in both directions; Go may keep them |
 | `*py.Object` | any Python object |
+| `*py.Subscription`, `py.Full` | `GoSubscription`, `"block"`...; see [below](#event-sources-need-a-bounded-queue) |
 | `iter.Seq`, `iter.Seq2`, `<-chan T` | iterators |
 | `context.Context` as first parameter | hidden; cancelled by Ctrl-C |
 | `time.Time`, `time.Duration` | `datetime`, `timedelta` |
@@ -114,42 +115,37 @@ It also has `CallMethod`, `Attr`, `SetAttr`, `Value`, `Release` and `Weak`. Modu
 
 Python runs callbacks one at a time (without free-threading), so a fast event source can outrun it. Do not start a goroutine
 per event: nanogopy lets them wait for Python, but they pile up without limit, use more and more memory, and deliver old events
-late and out of order. Use one goroutine per callback with a bounded channel, and decide what happens when it is full:
+late and out of order. Use a `py.Queue`, and let the Python side choose the size, because only it knows how fast its callback is:
 
 ```go
-queue := make(chan Event, 256)
-go func() {
-	for e := range queue {
-		if err := callback(e); err != nil {
-			log.Print(err)
-		}
-	}
-}()
-
-// In the event source:
-select {
-case queue <- e:
-default:
-	dropped.Add(1) // or block with a plain "queue <- e", if the source can wait
+//py:default size=256, full="drop_oldest"
+func (f *Feed) Subscribe(cb func(Event) error, size int, full py.Full) *py.Subscription {
+	q := py.NewQueue(size, full, cb)
+	f.add(q) // the source calls q.Send(event), and forgets q when q.Done() is closed
+	return q.Subscription()
 }
 ```
 
-Only the Python side knows how fast its callback is, so consider letting it choose. Make the size an ordinary parameter, and
-expose how many events were lost:
-
-```go
-//py:default queue=256
-func (f *Feed) Subscribe(cb func(Event) error, queue int) (*Subscription, error)
-
-func (s *Subscription) Dropped() int
-```
-
 ```python
-sub = feed.subscribe(on_event, queue=1000)
-...
-if sub.dropped():
-    log.warning("lost %d events", sub.dropped())
+with feed.subscribe(on_event, size=1000) as sub:
+    ...
+    if sub.dropped:
+        log.warning("lost %d events", sub.dropped)
 ```
+
+| `full` | When the queue is full | For |
+|---|---|---|
+| `"block"` | `Send` waits | files, jobs: nothing may be lost |
+| `"drop_oldest"` | the oldest event is lost | live data; use `size=1` for only the latest value |
+| `"drop_newest"` | the new event is lost | logs, samples |
+
+- Events arrive one at a time and in order. `sub.close()` or the end of the `with` block discards those still waiting.
+- **The first exception of the callback ends the subscription.** `sub.check()`, `sub.close()` and the end of the `with` block raise it.
+- Without parameters like these, Python users have no control. You can also fix the values, and use `q.Dropped()` and `q.Err()` in Go.
+- With `"block"`, a callback that makes the source send to its own full queue waits forever.
+- If Python should set the pace, return a `<-chan Event` instead and let it use `for` or `async for`.
+
+[doc/queue.md](doc/queue.md) has the details, and `Watch` in [examples/feed](examples/feed/feed.go) a complete example.
 
 ### Python exceptions as Go errors
 
@@ -214,7 +210,6 @@ See [doc/async.md](doc/async.md) and [examples/aio](examples/aio/aio.go).
 - **Builds are reproducible.** The same sources, options, and versions of Go and zig give the same wheel, byte for byte, in any directory.
   The binary therefore has no Git revision in it.
 - **`from module import *` does not hide Python's builtins.** A Go function `Open` is `module.open`, but `*` leaves it out.
-
 - **Slices and maps are copied.** `obj.items.append(x)` changes a copy; assign the whole list instead. Nested structs are not copied.
 - **`borrow` and `inout` data is only valid during the call.** Keeping such a slice in Go is a memory error.
 - **`fork()` breaks Go.** Later calls raise `RuntimeError`. Use the `spawn` or `forkserver` start method with `multiprocessing`.
