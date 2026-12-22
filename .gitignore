@@ -1,0 +1,6 @@
+.nanogopy-*/
+/dist/
+*.abi3.so
+*.abi3t.so
+*.pyd
+__pycache__/

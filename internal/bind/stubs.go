@@ -1,0 +1,299 @@
+package bind
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Output is the result of Generate.
+type Output struct {
+	Go, C string
+	Stubs map[string]string // module path ("" is the top level) -> .pyi text
+}
+
+func (m *Module) Generate() (*Output, error) {
+	g := &goGen{m: m, imports: map[string]string{}, done: map[string]bool{}, cbIndex: map[string]int{}}
+	src, fields, err := g.generate()
+	if err != nil {
+		return nil, err
+	}
+	return &Output{Go: src, C: g.generateC(fields), Stubs: m.stubs()}, nil
+}
+
+type stubGen struct {
+	m        *Module
+	pkg      *Pkg
+	imports  map[string]bool
+	siblings map[string]bool
+	shadow   map[string]bool // builtins hidden by names in this module
+}
+
+func (s *stubGen) builtin(n string) string {
+	if s.shadow[n] {
+		s.imports["import builtins"] = true
+		return "builtins." + n
+	}
+	return n
+}
+func (s *stubGen) from(mod, name string) string {
+	s.imports["from "+mod+" import "+name+" as _"+name] = true
+	return "_" + name
+}
+func (s *stubGen) ref(p *Pkg, name string) string {
+	if p == s.pkg {
+		return name
+	}
+	s.siblings[p.PyName] = true
+	return p.PyName + "." + name
+}
+
+func (s *stubGen) typ(t *Type, d direction) string {
+	switch t.Kind {
+	case KBool:
+		return s.builtin("bool")
+	case KInt, KUint:
+		return s.builtin("int")
+	case KFloat:
+		return s.builtin("float")
+	case KComplex:
+		return s.builtin("complex")
+	case KStr:
+		return s.builtin("str")
+	case KBytes:
+		if d == decode {
+			return s.from("collections.abc", "Buffer")
+		}
+		return s.builtin("bytes")
+	case KBorrow, KInout:
+		b := s.from("collections.abc", "Buffer")
+		if t.Kind == KBorrow {
+			b = s.from("collections.abc", "Sequence") + "[" + s.typ(t.Elem, d) + "] | " + b
+		}
+		return b
+	case KMemview:
+		return s.builtin("memoryview")
+	case KSlice, KArray:
+		if d == encode {
+			return s.builtin("list") + "[" + s.typ(t.Elem, d) + "]"
+		}
+		r := s.from("collections.abc", "Sequence") + "[" + s.typ(t.Elem, d) + "]"
+		if t.Elem.packed() {
+			r += " | " + s.from("collections.abc", "Buffer")
+		}
+		return r
+	case KMap:
+		n := s.builtin("dict")
+		if d == decode {
+			n = s.from("collections.abc", "Mapping")
+		}
+		return n + "[" + s.typ(t.Key, d) + ", " + s.typ(t.Elem, d) + "]"
+	case KClass:
+		n := s.ref(t.Class.Pkg, t.Class.Name)
+		if t.Nilable {
+			n += " | None"
+		}
+		return n
+	case KIface:
+		return s.ref(t.Class.Pkg, t.Class.Name) + " | None"
+	case KEnum:
+		return s.ref(t.Enum.Pkg, t.Enum.Name)
+	case KFunc:
+		var ps []string
+		for _, p := range t.Sig.Params {
+			ps = append(ps, s.typ(p.Type, d.flip()))
+		}
+		args := "[" + strings.Join(ps, ", ") + "]"
+		if t.Sig.Variadic {
+			args = "..."
+		}
+		return s.from("collections.abc", "Callable") + "[" + args + ", " + s.result(t.Sig, d) + "] | None"
+	case KIter:
+		return s.from("collections.abc", "Iterator") + "[" + s.typ(t.Elem, d) + "]"
+	case KTuple:
+		var is []string
+		for _, i := range t.Items {
+			is = append(is, s.typ(i, d))
+		}
+		return s.builtin("tuple") + "[" + strings.Join(is, ", ") + "]"
+	case KTime:
+		return s.from("datetime", "datetime")
+	case KDuration:
+		return s.from("datetime", "timedelta")
+	case KOpt:
+		return s.typ(t.Elem, d) + " | None"
+	}
+	return s.from("typing", "Any")
+}
+
+func (s *stubGen) result(sig *Sig, d direction) string {
+	if t := s.m.result(sig); t != nil {
+		return s.typ(t, d)
+	}
+	return "None"
+}
+
+func docstring(indent, doc string) string {
+	if doc == "" {
+		return ""
+	}
+	doc = strings.ReplaceAll(strings.ReplaceAll(doc, `\`, `\\`), `"""`, `\"\"\"`)
+	if strings.HasSuffix(doc, `"`) {
+		doc += " "
+	}
+	lines := strings.Split(doc, "\n")
+	for i := 1; i < len(lines); i++ {
+		if lines[i] != "" {
+			lines[i] = indent + lines[i]
+		}
+	}
+	if len(lines) > 1 {
+		lines = append(lines, indent)
+	}
+	return indent + `"""` + strings.Join(lines, "\n") + "\"\"\"\n"
+}
+
+func (s *stubGen) fn(indent string, f *Func) string {
+	var ps []string
+	if f.Class != nil {
+		ps = append(ps, "self")
+	}
+	if f.Kind == KindZero && len(f.Params) > 0 {
+		ps = append(ps, "*")
+	}
+	for i, p := range f.Params {
+		switch {
+		case f.Kind == KindMethod && (f.Name == "__eq__" || f.Name == "__ne__"):
+			ps = append(ps, p.Name+": "+s.builtin("object")+", /")
+		case f.Variadic && i == len(f.Params)-1:
+			ps = append(ps, "*"+p.Name+": "+s.typ(p.Type.Elem, decode))
+		case f.Kind == KindZero:
+			ps = append(ps, p.Name+": "+s.typ(p.Type, decode)+" = ...")
+		case p.Default != "":
+			ps = append(ps, p.Name+": "+s.typ(p.Type, decode)+" = "+p.Default)
+		default:
+			ps = append(ps, p.Name+": "+s.typ(p.Type, decode))
+		}
+	}
+	head := fmt.Sprintf("%sdef %s(%s) -> %s:", indent, f.Name, strings.Join(ps, ", "), s.result(f.Sig, encode))
+	if doc := docstring(indent+"    ", f.Doc); doc != "" {
+		return head + "\n" + doc
+	}
+	return head + " ...\n"
+}
+
+func (m *Module) stubs() map[string]string {
+	out := map[string]string{}
+	if len(m.Pkgs) == 1 {
+		out[""] = m.stub(m.Pkgs[0], true)
+		return out
+	}
+	var b strings.Builder
+	b.WriteString("# Generated by nanogopy.\n")
+	for _, p := range m.Pkgs {
+		fmt.Fprintf(&b, "from . import %s as %s\n", p.PyName, p.PyName)
+		out[p.PyName] = m.stub(p, false)
+	}
+	b.WriteString("\n" + errorStubs)
+	out[""] = b.String()
+	return out
+}
+
+const errorStubs = "class GoError(RuntimeError): ...\nclass GoPanic(GoError):\n    stack: str\n"
+
+func (m *Module) stub(p *Pkg, top bool) string {
+	s := &stubGen{m: m, pkg: p, imports: map[string]bool{}, siblings: map[string]bool{}, shadow: map[string]bool{}}
+	for n := range p.names {
+		s.shadow[n] = true
+	}
+	for _, c := range m.Classes {
+		if c.Pkg == p {
+			for n := range c.names {
+				s.shadow[n] = true
+			}
+		}
+	}
+	var b strings.Builder
+	if top {
+		b.WriteString(errorStubs)
+	} else {
+		s.imports["from . import GoError"] = true
+	}
+	for _, e := range m.Errors {
+		if e.Pkg == p {
+			fmt.Fprintf(&b, "class %s(GoError): ...\n", e.Name)
+		}
+	}
+	for _, c := range m.Consts {
+		if c.Pkg == p {
+			fmt.Fprintf(&b, "%s: %s\n", c.Name, s.builtin(c.PyType))
+		}
+	}
+	for _, e := range m.Enums {
+		if e.Pkg != p {
+			continue
+		}
+		base := "IntEnum"
+		if e.Str {
+			base = "StrEnum"
+		}
+		fmt.Fprintf(&b, "\nclass %s(%s):\n%s", e.Name, s.from("enum", base), docstring("    ", e.Doc))
+		for _, x := range e.Members {
+			fmt.Fprintf(&b, "    %s = %s\n", x.Name, x.Literal)
+		}
+	}
+	for _, c := range m.Classes {
+		if c.Pkg != p {
+			continue
+		}
+		var bases []string
+		for _, x := range c.Bases {
+			bases = append(bases, s.ref(x.Pkg, x.Name))
+		}
+		head := "class " + c.Name
+		if len(bases) > 0 {
+			head += "(" + strings.Join(bases, ", ") + ")"
+		}
+		body := docstring("    ", c.Doc)
+		for _, f := range c.Fields {
+			get, set := s.typ(f.Type, encode), s.typ(f.Type, decode)
+			if get == set {
+				body += fmt.Sprintf("    %s: %s\n%s", f.Name, get, docstring("    ", f.Doc))
+			} else {
+				body += fmt.Sprintf("    @%s\n    def %s(self) -> %s: ...\n    @%s.setter\n    def %s(self, value: %s) -> None: ...\n",
+					s.builtin("property"), f.Name, get, f.Name, f.Name, set)
+			}
+		}
+		for _, f := range m.Funcs {
+			if f.Class == c {
+				body += s.fn("    ", f)
+				if f.Name == "__eq__" && c.names["__hash__"] == "" {
+					body += "    __hash__: " + s.from("typing", "ClassVar") + "[None]  # type: ignore[assignment]\n"
+				}
+			}
+		}
+		if body == "" {
+			body = "    ...\n"
+		}
+		fmt.Fprintf(&b, "\n%s:\n%s", head, body)
+	}
+	b.WriteString("\n")
+	for _, f := range m.Funcs {
+		if f.Kind == KindFunc && f.Pkg == p {
+			b.WriteString(s.fn("", f))
+		}
+	}
+	for n := range s.siblings {
+		s.imports["from . import "+n] = true
+	}
+	var imports []string
+	for i := range s.imports {
+		imports = append(imports, i)
+	}
+	sort.Strings(imports)
+	head := "# Generated by nanogopy.\n" + docstring("", p.Doc)
+	if len(imports) > 0 {
+		head += strings.Join(imports, "\n") + "\n"
+	}
+	return head + "\n" + b.String()
+}

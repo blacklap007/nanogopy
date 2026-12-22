@@ -1,0 +1,745 @@
+// Package bind inspects Go packages and generates the glue that exposes them
+// to Python: Go thunks, C descriptor tables and type stubs.
+package bind
+
+import (
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"sort"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+type Options struct {
+	Name     string // Python module name; default: name of the first package
+	GoNames  bool   // keep Go spelling instead of snake_case
+	Dir      string
+	Env      []string
+	Tags     string
+	Patterns []string
+}
+
+// Skip records an exported identifier that was not bound, and why.
+type Skip struct{ Name, Reason string }
+
+// Module is everything the generators need to know.
+type Module struct {
+	Name     string
+	RootDir  string // directory of the main Go module
+	Pkgs     []*Pkg
+	Classes  []*Class
+	Enums    []*Enum
+	Errors   []*ErrVar
+	Consts   []*Const
+	Funcs    []*Func
+	Skipped  []Skip
+	opts     Options
+	mainPath string
+	classOf  map[*types.TypeName]*Class
+	enumOf   map[*types.TypeName]*Enum
+	bound    map[*types.Package]*Pkg
+	types    map[string]*Type
+	order    []*Type
+	docs     map[token.Pos]docInfo
+}
+
+type docInfo struct {
+	text string
+	dir  map[string]string
+}
+
+type Pkg struct {
+	Types  *types.Package
+	PyName string
+	Doc    string
+	Index  int
+	names  map[string]string // Python name -> Go name, to detect clashes
+}
+
+type Class struct {
+	Obj     *types.TypeName
+	Name    string
+	Doc     string
+	Pkg     *Pkg
+	Index   int
+	Iface   *types.Interface // nil for structs
+	Adapter []*Method        // interface methods callable on Python objects; nil if not possible
+	Fields  []*Field
+	Bases   []*Class
+	names   map[string]string
+	hasCtor bool
+}
+
+type Field struct {
+	Name, Doc, GoName string
+	Type              *Type
+}
+
+type Method struct {
+	Go, Py string
+	Sig    *Sig
+}
+
+type Enum struct {
+	Obj     *types.TypeName
+	Name    string
+	Doc     string
+	Pkg     *Pkg
+	Index   int
+	Str     bool
+	Members []Member
+}
+type Member struct{ Name, Literal string }
+type ErrVar struct {
+	Name, Doc string
+	Pkg       *Pkg
+	Obj       types.Object
+}
+type Const struct {
+	Name, Literal, PyType string
+	Pkg                   *Pkg
+}
+
+type Param struct {
+	Name    string
+	Type    *Type
+	Default string
+}
+
+type Sig struct {
+	Params   []Param
+	Results  []*Type
+	Ctx, Err bool
+	Variadic bool
+}
+
+type FuncKind int
+
+const (
+	KindFunc FuncKind = iota
+	KindMethod
+	KindCtor    // calls a NewT function
+	KindZero    // T(field=value)
+	KindClosure // a func value returned by Go
+)
+
+type Func struct {
+	*Sig
+	Name, Doc string
+	Go        string // Go identifier
+	Kind      FuncKind
+	Pkg       *Pkg
+	Class     *Class
+	HoldGIL   bool
+	NoPin     bool
+	Closure   *Type
+	Thunk     int
+}
+
+func (m *Module) skip(name, format string, args ...any) {
+	m.Skipped = append(m.Skipped, Skip{name, fmt.Sprintf(format, args...)})
+}
+
+// Load type-checks the packages for the target platform and builds the model.
+func Load(opts Options) (*Module, error) {
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo |
+			packages.NeedImports | packages.NeedModule | packages.NeedFiles | packages.NeedExportFile,
+		Dir: opts.Dir, Env: opts.Env,
+	}
+	if opts.Tags != "" {
+		cfg.BuildFlags = []string{"-tags=" + opts.Tags}
+	}
+	pkgs, err := packages.Load(cfg, opts.Patterns...)
+	if err != nil {
+		return nil, err
+	}
+	if len(pkgs) == 0 {
+		return nil, errors.New("no packages match")
+	}
+	m := &Module{
+		opts: opts, Name: opts.Name,
+		classOf: map[*types.TypeName]*Class{}, enumOf: map[*types.TypeName]*Enum{},
+		bound: map[*types.Package]*Pkg{}, types: map[string]*Type{}, docs: map[token.Pos]docInfo{},
+	}
+	for _, p := range pkgs {
+		if len(p.Errors) > 0 {
+			var b strings.Builder
+			for _, e := range p.Errors {
+				fmt.Fprintf(&b, "\n  %s", e)
+			}
+			return nil, fmt.Errorf("package %s does not build:%s", p.PkgPath, b.String())
+		}
+		if p.Name == "main" {
+			return nil, fmt.Errorf("%s is a main package; Go does not allow importing it", p.PkgPath)
+		}
+		if p.Module != nil && p.Module.Main {
+			m.RootDir, m.mainPath = p.Module.Dir, p.Module.Path
+		}
+		pk := &Pkg{Types: p.Types, PyName: safe(p.Name), Index: len(m.Pkgs), names: map[string]string{"GoError": "", "GoPanic": ""}}
+		m.bound[p.Types] = pk
+		m.Pkgs = append(m.Pkgs, pk)
+		for _, f := range p.Syntax {
+			if f.Doc != nil && pk.Doc == "" {
+				pk.Doc = strings.TrimSpace(f.Doc.Text())
+			}
+			m.collectDocs(f)
+		}
+	}
+	if m.Name == "" {
+		m.Name = m.Pkgs[0].PyName
+	}
+	if !isPyIdent(m.Name) || !isASCII(m.Name) {
+		return nil, fmt.Errorf("%q is not a usable module name", m.Name)
+	}
+	if len(m.Pkgs) > 1 { // submodules follow the top-level module
+		seen := map[string]bool{}
+		for _, p := range m.Pkgs {
+			if seen[p.PyName] {
+				return nil, fmt.Errorf("two packages are named %s", p.PyName)
+			}
+			seen[p.PyName] = true
+			p.Index++
+		}
+	}
+	m.collectTypes()
+	m.collectMembers()
+	return m, nil
+}
+
+func isASCII(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r > 127 }) < 0
+}
+
+func (m *Module) collectDocs(f *ast.File) {
+	put := func(pos token.Pos, groups ...*ast.CommentGroup) {
+		d := docInfo{dir: directives(groups...)}
+		for _, g := range groups {
+			if t := strings.TrimSpace(g.Text()); t != "" {
+				d.text = t
+				break
+			}
+		}
+		m.docs[pos] = d
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			put(n.Name.Pos(), n.Doc)
+			return false
+		case *ast.GenDecl:
+			for _, s := range n.Specs {
+				var outer *ast.CommentGroup
+				if !n.Lparen.IsValid() {
+					outer = n.Doc
+				}
+				switch s := s.(type) {
+				case *ast.TypeSpec:
+					put(s.Name.Pos(), s.Doc, outer)
+				case *ast.ValueSpec:
+					for _, id := range s.Names {
+						put(id.Pos(), s.Doc, outer, s.Comment)
+					}
+				}
+			}
+		case *ast.Field:
+			for _, id := range n.Names {
+				put(id.Pos(), n.Doc, n.Comment)
+			}
+		}
+		return true
+	})
+}
+
+func (m *Module) pyName(o types.Object) string {
+	if n := m.docs[o.Pos()].dir["name"]; n != "" {
+		return n
+	}
+	if m.opts.GoNames {
+		return safe(o.Name())
+	}
+	return safe(snake(o.Name()))
+}
+
+func (m *Module) skipped(o types.Object) bool {
+	_, ok := m.docs[o.Pos()].dir["skip"]
+	return ok
+}
+
+// claim reserves a Python name; on a clash the later Go name is reported.
+func (m *Module) claim(names map[string]string, py, goName string) bool {
+	if !isPyIdent(py) {
+		m.skip(goName, "%q is not a valid Python name", py)
+		return false
+	}
+	if old, ok := names[py]; ok {
+		if old == "" {
+			old = "a name reserved by nanogopy"
+		}
+		m.skip(goName, "Python name %q is already used by %s", py, old)
+		return false
+	}
+	names[py] = goName
+	return true
+}
+
+func exported(p *Pkg) []types.Object {
+	s := p.Types.Scope()
+	var out []types.Object
+	for _, n := range s.Names() {
+		if o := s.Lookup(n); o.Exported() {
+			out = append(out, o)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Pos() < out[j].Pos() })
+	return out
+}
+
+func qual(p *Pkg, o types.Object) string { return p.Types.Name() + "." + o.Name() }
+
+// collectTypes registers classes and enums, so that signatures can refer to them.
+func (m *Module) collectTypes() {
+	for _, p := range m.Pkgs {
+		objs := exported(p)
+		consts := map[*types.TypeName][]*types.Const{}
+		for _, o := range objs {
+			if c, ok := o.(*types.Const); ok && !m.skipped(c) {
+				if n, ok := types.Unalias(c.Type()).(*types.Named); ok {
+					consts[n.Obj()] = append(consts[n.Obj()], c)
+				}
+			}
+		}
+		for _, o := range objs {
+			tn, ok := o.(*types.TypeName)
+			if !ok || m.skipped(o) || tn.IsAlias() {
+				continue
+			}
+			named := tn.Type().(*types.Named)
+			if named.TypeParams().Len() > 0 {
+				m.skip(qual(p, o), "generic types are not supported")
+				continue
+			}
+			name := m.docs[o.Pos()].dir["name"]
+			if name == "" {
+				name = o.Name()
+			}
+			doc := m.docs[o.Pos()].text
+			switch u := named.Underlying().(type) {
+			case *types.Interface:
+				if !u.IsMethodSet() {
+					m.skip(qual(p, o), "type constraints are not supported")
+					continue
+				}
+				if u.NumMethods() == 0 {
+					continue // treated as any
+				}
+				if m.claim(p.names, name, o.Name()) {
+					m.addClass(&Class{Obj: tn, Name: name, Doc: doc, Pkg: p, Iface: u})
+				}
+			case *types.Struct:
+				if m.claim(p.names, name, o.Name()) {
+					m.addClass(&Class{Obj: tn, Name: name, Doc: doc, Pkg: p})
+				}
+			case *types.Basic:
+				cs := consts[tn]
+				str := u.Info()&types.IsString != 0
+				if len(cs) == 0 || (!str && u.Info()&types.IsInteger == 0) {
+					m.noteMethods(p, named)
+					continue
+				}
+				if !m.claim(p.names, name, o.Name()) {
+					continue
+				}
+				e := &Enum{Obj: tn, Name: name, Doc: doc, Pkg: p, Index: len(m.Enums), Str: str}
+				seen := map[string]string{"NAME": "", "VALUE": ""}
+				for _, c := range cs {
+					if n := m.memberName(tn.Name(), c); m.claim(seen, n, c.Name()) {
+						e.Members = append(e.Members, Member{n, literal(c.Val())})
+					}
+				}
+				m.Enums = append(m.Enums, e)
+				m.enumOf[tn] = e
+			default:
+				m.noteMethods(p, named)
+			}
+		}
+	}
+	// Interface types a struct implements become its Python base classes.
+	for _, c := range m.Classes {
+		if c.Iface != nil {
+			continue
+		}
+		for _, i := range m.Classes {
+			if i.Iface != nil && types.Implements(types.NewPointer(c.Obj.Type()), i.Iface) {
+				c.Bases = append(c.Bases, i)
+			}
+		}
+	}
+	// Bases must exist before the classes that use them.
+	sort.SliceStable(m.Classes, func(i, j int) bool { return m.Classes[i].Iface != nil && m.Classes[j].Iface == nil })
+	for i, c := range m.Classes {
+		c.Index = i
+	}
+}
+
+func (m *Module) addClass(c *Class) {
+	c.names = map[string]string{}
+	m.Classes = append(m.Classes, c)
+	m.classOf[c.Obj] = c
+}
+
+func (m *Module) noteMethods(p *Pkg, n *types.Named) {
+	for i := 0; i < n.NumMethods(); i++ {
+		if f := n.Method(i); f.Exported() {
+			m.skip(qual(p, n.Obj())+"."+f.Name(), "%s converts to a plain Python value, which cannot have Go methods", n.Obj().Name())
+		}
+	}
+}
+
+// memberName turns ColorDarkRed of type Color into DARK_RED.
+func (m *Module) memberName(typ string, c *types.Const) string {
+	if n := m.docs[c.Pos()].dir["name"]; n != "" {
+		return n
+	}
+	if m.opts.GoNames {
+		return safe(c.Name())
+	}
+	n := c.Name()
+	if rest := strings.TrimPrefix(n, typ); rest != "" && rest != n && rest[0] >= 'A' && rest[0] <= 'Z' {
+		n = rest
+	}
+	return strings.ToUpper(snake(n))
+}
+
+// literal renders a constant as a Python literal.
+func literal(v constant.Value) string {
+	switch v.Kind() {
+	case constant.Bool:
+		if constant.BoolVal(v) {
+			return "True"
+		}
+		return "False"
+	case constant.String:
+		return strconv.QuoteToASCII(constant.StringVal(v))
+	case constant.Float:
+		f, _ := constant.Float64Val(v)
+		s := strconv.FormatFloat(f, 'g', -1, 64)
+		if !strings.ContainsAny(s, ".eE") {
+			s += ".0"
+		}
+		return strings.Replace(s, "+Inf", "1e999", 1)
+	case constant.Complex:
+		re, _ := constant.Float64Val(constant.Real(v))
+		im, _ := constant.Float64Val(constant.Imag(v))
+		return fmt.Sprintf("%g%+gj", re, im)
+	}
+	return v.ExactString()
+}
+
+var pyConstType = map[constant.Kind]string{constant.Bool: "bool", constant.String: "str",
+	constant.Int: "int", constant.Float: "float", constant.Complex: "complex"}
+
+var errorType = types.Universe.Lookup("error").Type()
+
+func (m *Module) collectMembers() {
+	for _, c := range m.Classes {
+		if c.Iface != nil {
+			m.interfaceAdapter(c)
+		}
+	}
+	for _, p := range m.Pkgs {
+		for _, o := range exported(p) {
+			if m.skipped(o) {
+				continue
+			}
+			switch o := o.(type) {
+			case *types.Const:
+				if n, ok := types.Unalias(o.Type()).(*types.Named); ok && m.enumOf[n.Obj()] != nil {
+					continue
+				}
+				name := strings.ToUpper(m.pyName(o))
+				if m.opts.GoNames || m.docs[o.Pos()].dir["name"] != "" {
+					name = m.pyName(o)
+				}
+				v := o.Val()
+				if b, ok := o.Type().Underlying().(*types.Basic); ok && b.Info()&types.IsFloat != 0 {
+					v = constant.ToFloat(v)
+				} else if ok && b.Info()&types.IsInteger != 0 {
+					v = constant.ToInt(v)
+				}
+				lit := literal(v)
+				if v.Kind() == constant.Int && b2float(o) {
+					lit += ".0"
+				}
+				if m.claim(p.names, name, o.Name()) {
+					typ := pyConstType[v.Kind()]
+					if b2float(o) {
+						typ = "float"
+					}
+					m.Consts = append(m.Consts, &Const{Name: name, Literal: lit, PyType: typ, Pkg: p})
+				}
+			case *types.Var:
+				if !types.Identical(o.Type(), errorType) {
+					m.skip(qual(p, o), "package variables are not supported; export a function instead")
+					continue
+				}
+				if m.claim(p.names, o.Name(), o.Name()) {
+					doc := m.docs[o.Pos()].text
+					m.Errors = append(m.Errors, &ErrVar{Name: o.Name(), Doc: doc, Pkg: p, Obj: o})
+				}
+			case *types.Func:
+				m.addFunc(p, o)
+			}
+		}
+	}
+	for _, c := range m.Classes {
+		m.addMembers(c)
+	}
+}
+
+func b2float(o *types.Const) bool {
+	b, ok := o.Type().Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsFloat != 0
+}
+
+// addFunc binds a package-level function, or makes NewT the constructor of T.
+func (m *Module) addFunc(p *Pkg, o *types.Func) {
+	sig := o.Type().(*types.Signature)
+	if sig.TypeParams().Len() > 0 {
+		m.skip(qual(p, o), "generic functions are not supported")
+		return
+	}
+	f := &Func{Go: o.Name(), Pkg: p, Doc: m.docs[o.Pos()].text}
+	if !m.finishFunc(f, o, sig, qual(p, o)) {
+		return
+	}
+	if t, ok := strings.CutPrefix(o.Name(), "New"); ok && len(f.Results) == 1 && m.docs[o.Pos()].dir["name"] == "" {
+		r := f.Results[0]
+		if (r.Kind == KClass) && r.Class.Obj.Name() == t && r.Class.Pkg == p && r.Class.Iface == nil {
+			f.Kind, f.Class, f.Name = KindCtor, r.Class, "__init__"
+			r.Class.hasCtor = true
+			r.Class.names["__init__"] = o.Name()
+			f.Results = nil
+			m.Funcs = append(m.Funcs, f)
+			return
+		}
+	}
+	f.Name = m.pyName(o)
+	if m.claim(p.names, f.Name, o.Name()) {
+		m.Funcs = append(m.Funcs, f)
+	}
+}
+
+// finishFunc converts the signature and applies directives.
+func (m *Module) finishFunc(f *Func, o types.Object, sig *types.Signature, label string) bool {
+	s, err := m.signature(sig, decode)
+	if err != nil {
+		m.skip(label, "%s", err)
+		return false
+	}
+	f.Sig = s
+	dir := m.docs[o.Pos()].dir
+	bad := func(format string, args ...any) bool {
+		m.skip(label, format, args...)
+		return false
+	}
+	find := func(name string) *Param {
+		for i := range s.Params {
+			if s.Params[i].Name == name || s.Params[i].Name == snake(name) {
+				return &s.Params[i]
+			}
+		}
+		return nil
+	}
+	for key, val := range dir {
+		switch key {
+		case "name", "skip":
+		case "hold-gil":
+			f.HoldGIL = true
+			if s.Ctx {
+				return bad("//py:hold-gil cannot be combined with a context parameter")
+			}
+			for _, p := range s.Params {
+				if p.Type.callsPython() {
+					return bad("//py:hold-gil cannot be combined with callbacks")
+				}
+			}
+		case "default":
+			for _, kv := range splitTop(val, ',') {
+				k, v, ok := strings.Cut(kv, "=")
+				p := find(strings.TrimSpace(k))
+				if !ok || p == nil {
+					return bad("//py:default: no parameter matches %q", strings.TrimSpace(kv))
+				}
+				p.Default = strings.TrimSpace(v)
+			}
+		case "borrow", "inout":
+			for _, n := range strings.FieldsFunc(val, func(r rune) bool { return r == ' ' || r == ',' }) {
+				p := find(n)
+				if p == nil || (s.Variadic && p == &s.Params[len(s.Params)-1]) {
+					return bad("//py:%s: %q is not a numeric slice parameter", key, n)
+				}
+				elem := p.Type.Elem
+				if p.Type.Kind == KBytes {
+					elem = m.mustBasic(types.Typ[types.Uint8])
+				} else if p.Type.Kind != KSlice || !elem.packed() {
+					return bad("//py:%s: %q is not a numeric slice parameter", key, n)
+				}
+				kind := KBorrow
+				if key == "inout" {
+					kind = KInout
+				}
+				p.Type = m.intern(&Type{Kind: kind, Go: p.Type.Go, Elem: elem})
+				f.NoPin = true
+			}
+		case "return":
+			if val != "memoryview" {
+				return bad("//py:return: unknown form %q", val)
+			}
+			n := 0
+			for i, r := range s.Results {
+				if r.Kind == KSlice && r.Elem.packed() {
+					s.Results[i] = m.intern(&Type{Kind: KMemview, Go: r.Go, Elem: r.Elem})
+					n++
+				} else if r.Kind == KBytes {
+					u8 := m.mustBasic(types.Typ[types.Uint8])
+					s.Results[i] = m.intern(&Type{Kind: KMemview, Go: r.Go, Elem: u8})
+					n++
+				}
+			}
+			if n == 0 {
+				return bad("//py:return memoryview: no numeric slice is returned")
+			}
+		default:
+			return bad("unknown directive //py:%s", key)
+		}
+	}
+	seen := false
+	for i, p := range s.Params {
+		if s.Variadic && i == len(s.Params)-1 {
+			break
+		}
+		if seen && p.Default == "" {
+			return bad("parameter %s without a default follows one with a default", p.Name)
+		}
+		seen = seen || p.Default != ""
+	}
+	if len(s.Params) > 60 {
+		return bad("too many parameters")
+	}
+	return true
+}
+
+func (m *Module) addMembers(c *Class) {
+	label := c.Pkg.Types.Name() + "." + c.Obj.Name()
+	var recv types.Type = c.Obj.Type()
+	if c.Iface == nil {
+		recv = types.NewPointer(recv)
+	}
+	ms := types.NewMethodSet(recv)
+	for i := 0; i < ms.Len(); i++ {
+		o := ms.At(i).Obj().(*types.Func)
+		if !o.Exported() || m.skipped(o) {
+			continue
+		}
+		f := &Func{Go: o.Name(), Kind: KindMethod, Class: c, Pkg: c.Pkg, Doc: m.docs[o.Pos()].text}
+		if !m.finishFunc(f, o, ms.At(i).Type().(*types.Signature), label+"."+o.Name()) {
+			continue
+		}
+		f.Name = m.pyName(o)
+		if o.Name() == "String" && len(f.Params) == 0 && len(f.Results) == 1 && f.Results[0].Kind == KStr {
+			f.Name = "__str__"
+		}
+		if m.claim(c.names, f.Name, o.Name()) {
+			m.Funcs = append(m.Funcs, f)
+		}
+	}
+	if c.Iface != nil {
+		return
+	}
+	m.addFields(c, c.Obj.Type().Underlying().(*types.Struct), label, map[*types.Struct]bool{})
+	if !c.hasCtor {
+		f := &Func{Name: "__init__", Kind: KindZero, Class: c, Pkg: c.Pkg, Sig: &Sig{}}
+		for _, fd := range c.Fields {
+			f.Params = append(f.Params, Param{Name: fd.Name, Type: fd.Type})
+		}
+		if len(f.Params) > 60 {
+			f.Params = f.Params[:60]
+		}
+		m.Funcs = append(m.Funcs, f)
+	}
+}
+
+func (m *Module) addFields(c *Class, st *types.Struct, label string, seen map[*types.Struct]bool) {
+	if seen[st] {
+		return
+	}
+	seen[st] = true
+	var embedded []*types.Struct
+	for i := 0; i < st.NumFields(); i++ {
+		v := st.Field(i)
+		if v.Embedded() {
+			t := v.Type()
+			if p, ok := t.Underlying().(*types.Pointer); ok {
+				t = p.Elem()
+			}
+			if s, ok := t.Underlying().(*types.Struct); ok {
+				embedded = append(embedded, s)
+			}
+		}
+		if !v.Exported() || m.skipped(v) {
+			continue
+		}
+		// Skip fields shadowed by a shallower one.
+		if o, _, _ := types.LookupFieldOrMethod(c.Obj.Type(), true, c.Pkg.Types, v.Name()); o != v {
+			continue
+		}
+		t, err := m.classify(v.Type())
+		if err == nil {
+			err = t.check(encode)
+		}
+		if err == nil {
+			err = t.check(decode)
+		}
+		if err != nil {
+			if !v.Embedded() {
+				m.skip(label+"."+v.Name(), "%s", err)
+			}
+			continue
+		}
+		name := m.pyName(v)
+		if m.claim(c.names, name, v.Name()) {
+			c.Fields = append(c.Fields, &Field{Name: name, GoName: v.Name(), Type: t, Doc: m.docs[v.Pos()].text})
+		}
+	}
+	for _, s := range embedded {
+		m.addFields(c, s, label, seen)
+	}
+}
+
+// interfaceAdapter prepares calling the interface's methods on Python objects.
+func (m *Module) interfaceAdapter(c *Class) {
+	var out []*Method
+	for i := 0; i < c.Iface.NumMethods(); i++ {
+		f := c.Iface.Method(i)
+		if !f.Exported() {
+			return
+		}
+		s, err := m.signature(f.Type().(*types.Signature), encode)
+		if err != nil {
+			return
+		}
+		name := m.pyName(f)
+		if f.Name() == "String" && len(s.Params) == 0 && len(s.Results) == 1 && s.Results[0].Kind == KStr {
+			name = "__str__"
+		}
+		out = append(out, &Method{Go: f.Name(), Py: name, Sig: s})
+	}
+	c.Adapter = out
+}

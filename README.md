@@ -1,0 +1,107 @@
+# nanogopy
+
+nanogopy turns a Go package into a Python extension module.
+
+- **One binary per platform** for CPython 3.12 and later, using the stable ABI. Free-threaded Python 3.15+ is an option.
+- **Cross-compiles by default.** Build Linux, macOS and Windows wheels on one machine, with no Python or SDK for the target.
+- **Plain Go.** Your package needs no imports and no wrapper code.
+- **Typed.** Every module comes with `.pyi` stubs.
+
+It follows [gopy](https://github.com/go-python/gopy) in what it does and
+[nanobind](https://github.com/wjakob/nanobind) in how. See [doc/design.md](doc/design.md) for the design.
+
+## Quick start
+
+You need Go 1.26 or later to build the tool, and Go 1.24 or later to build modules. Local builds use your C compiler.
+Wheels and other platforms use zig: `pip install ziglang`.
+
+```console
+$ go build -o nanogopy ./cmd/nanogopy
+$ ./nanogopy build ./examples/counter
+$ python3 -c "import counter; c = counter.Counter(step=2); print(c.add(), c.add())"
+2 4
+```
+
+Build wheels:
+
+```console
+$ ./nanogopy wheel -version 1.0 ./examples/counter                 # this platform
+$ ./nanogopy wheel -version 1.0 -target all ./examples/counter     # every supported platform
+$ ./nanogopy wheel -version 1.0 -target linux/arm64,windows/amd64 -freethreaded ./examples/counter
+```
+
+Run `nanogopy` inside your Go module. Several packages can be given; each becomes a submodule.
+Anything that cannot be exposed is listed with the reason; `-strict` turns that into an error.
+
+## Platforms
+
+| Target | Status |
+|---|---|
+| `linux/amd64` | Tested on Python 3.12 – 3.15 and free-threaded 3.15 |
+| `windows/amd64` | Tested on Python 3.13 under Wine, not yet on real Windows |
+| `linux/arm64`, `windows/arm64`, `darwin/amd64`, `darwin/arm64` | Builds; **not yet run** |
+| `linux/amd64/musl`, `linux/arm64/musl` | Builds, but probably will not load; not part of `all` |
+
+## How Go looks from Python
+
+| Go | Python |
+|---|---|
+| `func DoThing(maxSize int)` | `do_thing(max_size)` |
+| `NewT(...)` | `T(...)`; without it, `T(field=value)` |
+| exported fields, `String()` | attributes, `str()` |
+| last result `error` | raises `GoError`; exported `ErrX` variables become exception classes |
+| panic | raises `GoPanic`, with the Go stack in `.stack` |
+| `[]T`, `map[K]V` | `list`, `dict`; numeric slices also accept NumPy arrays and other buffers |
+| typed constants | `IntEnum` or `StrEnum` |
+| interfaces | classes; Python objects with the same methods are accepted |
+| `func` values | callables, in both directions |
+| `iter.Seq`, `iter.Seq2`, `<-chan T` | iterators |
+| `context.Context` as first parameter | hidden; cancelled by Ctrl-C |
+| `time.Time`, `time.Duration` | `datetime`, `timedelta` |
+
+Comments on the Go side adjust the result:
+
+```go
+//py:name __len__          // another Python name, including special methods
+//py:default sep=","       // default argument
+//py:borrow data           // read a buffer in place, without copying
+//py:inout data            // modify a buffer in place
+//py:return memoryview     // return a numeric slice as a buffer
+//py:hold-gil              // for very short functions that never block
+//py:skip                  // do not expose
+```
+
+## Things to know
+
+- **Slices and maps are copied.** `obj.items.append(x)` changes a copy; assign the whole list instead. Nested structs are not copied.
+- **`borrow` and `inout` data is only valid during the call.** Keeping such a slice in Go is a memory error.
+- **`fork()` breaks Go.** Later calls raise `RuntimeError`. Use the `spawn` or `forkserver` start method with `multiprocessing`.
+- **A panic in a goroutine you start ends the process**, as in any Go program. This includes a Python callback that raises there, if its Go type has no `error` result.
+- **Naive `datetime` values mean local time.** On Windows, Python cannot convert those before 1970; pass timezone-aware values.
+- **Two wrappers of one Go object** are equal (`==`) but not identical (`is`).
+- **References from Go to Python** are returned after Go's garbage collector runs, so callables and exceptions may live a little longer than expected.
+
+## Call overhead
+
+Measured on one Linux machine with Python 3.14; use it for relative cost only.
+
+| Call | Time |
+|---|---|
+| Python function adding two ints | 0.08 µs |
+| Go function adding two ints | 0.40 µs |
+| the same kind of call with `//py:hold-gil` | 0.28 µs |
+| reading a field | 0.25 µs |
+| summing a 1000-element buffer in place | 2.5 µs |
+| list of 1000 ints in, list out | 51 µs |
+| Go calling a Python function | about 2.5 µs |
+
+Calls that do little work are faster in plain Python. Go pays off when each call does more.
+
+## Tests
+
+```console
+$ go test ./...                                    # uses python3 from PATH
+$ NANOGOPY_PYTHONS="linux/amd64 = /opt/py314/bin/python3" go test ./internal/e2e
+```
+
+`internal/e2e` describes how to list more interpreters, emulators and the free-threaded build.
