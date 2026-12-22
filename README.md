@@ -38,6 +38,7 @@ $ nanogopy wheel -version 1.0 -target linux/arm64,windows/amd64 -freethreaded ./
 ```
 
 Run `nanogopy` inside your Go module. Several packages can be given; each becomes a submodule.
+A module cannot have the name of a module in Python's standard library, such as `json`; choose another with `-name`.
 Anything that cannot be exposed is listed with the reason; `-strict` turns that into an error.
 
 ## Platforms
@@ -105,9 +106,50 @@ func Later(fn *py.Object, d time.Duration) {
 }
 ```
 
-It also has `CallMethod`, `Attr`, `SetAttr`, `Value`, `Release` and `Weak`. Modules that import it need Go 1.26. Because nanogopy has
-no public address yet, they also need `replace nanogopy => /path/to/nanogopy` in their `go.mod`, followed by `go mod tidy`. [examples/feed](examples/feed/feed.go) shows both kinds, and
+It also has `CallMethod`, `Attr`, `SetAttr`, `Value`, `Release` and `Weak`. Modules that import it need Go 1.26 and
+`go get github.com/blacklap007/nanogopy/py`. [examples/feed](examples/feed/feed.go) shows both kinds, and
 [doc/gc.md](doc/gc.md) explains how the two garbage collectors cooperate.
+
+### Event sources need a bounded queue
+
+Python runs callbacks one at a time (without free-threading), so a fast event source can outrun it. Do not start a goroutine
+per event: nanogopy lets them wait for Python, but they pile up without limit, use more and more memory, and deliver old events
+late and out of order. Use one goroutine per callback with a bounded channel, and decide what happens when it is full:
+
+```go
+queue := make(chan Event, 256)
+go func() {
+	for e := range queue {
+		if err := callback(e); err != nil {
+			log.Print(err)
+		}
+	}
+}()
+
+// In the event source:
+select {
+case queue <- e:
+default:
+	dropped.Add(1) // or block with a plain "queue <- e", if the source can wait
+}
+```
+
+Only the Python side knows how fast its callback is, so consider letting it choose. Make the size an ordinary parameter, and
+expose how many events were lost:
+
+```go
+//py:default queue=256
+func (f *Feed) Subscribe(cb func(Event) error, queue int) (*Subscription, error)
+
+func (s *Subscription) Dropped() int
+```
+
+```python
+sub = feed.subscribe(on_event, queue=1000)
+...
+if sub.dropped():
+    log.warning("lost %d events", sub.dropped())
+```
 
 ### Python exceptions as Go errors
 
@@ -168,6 +210,10 @@ This works with asyncio, compatible loops such as uvloop, and trio. Other event 
 See [doc/async.md](doc/async.md) and [examples/aio](examples/aio/aio.go).
 
 ## Things to know
+
+- **Builds are reproducible.** The same sources, options, and versions of Go and zig give the same wheel, byte for byte, in any directory.
+  The binary therefore has no Git revision in it.
+- **`from module import *` does not hide Python's builtins.** A Go function `Open` is `module.open`, but `*` leaves it out.
 
 - **Slices and maps are copied.** `obj.items.append(x)` changes a copy; assign the whole list instead. Nested structs are not copied.
 - **`borrow` and `inout` data is only valid during the call.** Keeping such a slice in Go is a memory error.

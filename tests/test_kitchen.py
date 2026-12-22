@@ -94,6 +94,23 @@ class Scalars(unittest.TestCase):
         self.assertIn("Go function add", repr(k.add))
 
 
+class StarImport(unittest.TestCase):
+    def test_builtins_are_not_hidden(self):
+        ns = {}
+        exec("from kitchen.kitchen import *", ns)
+        self.assertNotIn("str", ns)
+        self.assertNotIn("range", ns)
+        now = sys.modules["kitchen.kitchen"]  # another test imports the module again
+        for n in now.__all__:
+            self.assertIs(ns[n], getattr(now, n))
+        self.assertTrue(callable(k.str))
+        self.assertEqual({n for n in dir(k) if n[0] != "_"} - set(k.__all__), {"any", "enumerate", "range", "str"})
+
+    def test_only_if_needed(self):
+        self.assertFalse(hasattr(shapes, "__all__"))
+        self.assertFalse(hasattr(top, "__all__"))
+
+
 class Containers(unittest.TestCase):
     def test_lists(self):
         for v in ([1, 2], (1, 2), range(1, 3), array.array("q", [1, 2]), array.array("b", [1, 2]), {1: 0, 2: 0}.keys(), iter([1, 2])):

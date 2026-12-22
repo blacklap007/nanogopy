@@ -3,13 +3,16 @@
 package bind
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +53,7 @@ type Module struct {
 	types    map[string]*Type
 	order    []*Type
 	docs     map[token.Pos]docInfo
+	fset     *token.FileSet
 }
 
 type docInfo struct {
@@ -160,7 +164,7 @@ func Load(opts Options) (*Module, error) {
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo |
 			packages.NeedImports | packages.NeedModule | packages.NeedFiles | packages.NeedExportFile,
-		Dir: opts.Dir, Env: opts.Env,
+		Dir: opts.Dir, Env: opts.Env, Fset: token.NewFileSet(),
 	}
 	if opts.Tags != "" {
 		cfg.BuildFlags = []string{"-tags=" + opts.Tags}
@@ -175,7 +179,7 @@ func Load(opts Options) (*Module, error) {
 	m := &Module{
 		opts: opts, Name: opts.Name,
 		classOf: map[*types.TypeName]*Class{}, enumOf: map[*types.TypeName]*Enum{},
-		bound: map[*types.Package]*Pkg{}, types: map[string]*Type{}, docs: map[token.Pos]docInfo{},
+		bound: map[*types.Package]*Pkg{}, types: map[string]*Type{}, docs: map[token.Pos]docInfo{}, fset: cfg.Fset,
 	}
 	for _, p := range pkgs {
 		if len(p.Errors) > 0 {
@@ -207,6 +211,10 @@ func Load(opts Options) (*Module, error) {
 	}
 	if !isPyIdent(m.Name) || !isASCII(m.Name) {
 		return nil, fmt.Errorf("%q is not a usable module name", m.Name)
+	}
+	if stdlibModules[m.Name] {
+		return nil, fmt.Errorf("the module cannot be named %s, because Python's standard library has a module of that name; "+
+			"choose another name with -name", m.Name)
 	}
 	if len(m.Pkgs) > 1 { // submodules follow the top-level module
 		seen := map[string]bool{}
@@ -336,7 +344,8 @@ func (m *Module) claim(names map[string]string, py, goName string) bool {
 	return true
 }
 
-func exported(p *Pkg) []types.Object {
+// exported returns the exported objects of p in source order.
+func (m *Module) exported(p *Pkg) []types.Object {
 	s := p.Types.Scope()
 	var out []types.Object
 	for _, n := range s.Names() {
@@ -344,8 +353,42 @@ func exported(p *Pkg) []types.Object {
 			out = append(out, o)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Pos() < out[j].Pos() })
+	// Not by Pos: files are parsed in parallel, so its order across files varies.
+	slices.SortFunc(out, func(a, b types.Object) int {
+		x, y := m.fset.Position(a.Pos()), m.fset.Position(b.Pos())
+		return cmp.Or(strings.Compare(x.Filename, y.Filename), cmp.Compare(x.Offset, y.Offset))
+	})
 	return out
+}
+
+// starNames returns the names that "from module import *" should give, for
+// package p or, with nil, for a top-level module with submodules. It leaves out
+// names that would hide a Python builtin. If there are none, it returns nil,
+// since Python's default is right then.
+func (m *Module) starNames(p *Pkg) []string {
+	names, hides := map[string]bool{}, false
+	add := func(n string) {
+		if builtinNames[n] {
+			hides = true
+		} else if !strings.HasPrefix(n, "_") {
+			names[n] = true
+		}
+	}
+	if p == nil {
+		for _, sub := range m.Pkgs {
+			add(sub.PyName)
+		}
+		p = &Pkg{names: map[string]string{"GoError": "", "GoPanic": "", "go_errors": ""}}
+	}
+	for n, goName := range p.names {
+		if goName != "" || p.Index == 0 { // submodules do not have nanogopy's own names
+			add(n)
+		}
+	}
+	if !hides {
+		return nil
+	}
+	return slices.AppendSeq([]string{}, slices.Values(slices.Sorted(maps.Keys(names))))
 }
 
 func qual(p *Pkg, o types.Object) string { return p.Types.Name() + "." + o.Name() }
@@ -353,7 +396,7 @@ func qual(p *Pkg, o types.Object) string { return p.Types.Name() + "." + o.Name(
 // collectTypes registers classes and enums, so that signatures can refer to them.
 func (m *Module) collectTypes() {
 	for _, p := range m.Pkgs {
-		objs := exported(p)
+		objs := m.exported(p)
 		consts := map[*types.TypeName][]*types.Const{}
 		for _, o := range objs {
 			if c, ok := o.(*types.Const); ok && !m.skipped(c) {
@@ -501,7 +544,7 @@ func (m *Module) collectMembers() {
 		}
 	}
 	for _, p := range m.Pkgs {
-		for _, o := range exported(p) {
+		for _, o := range m.exported(p) {
 			if m.skipped(o) {
 				continue
 			}
@@ -623,7 +666,8 @@ func (m *Module) finishFunc(f *Func, o types.Object, sig *types.Signature, label
 		}
 		return nil
 	}
-	for key, val := range dir {
+	for _, key := range slices.Sorted(maps.Keys(dir)) { // so that errors do not vary
+		val := dir[key]
 		switch key {
 		case "name", "skip":
 		case "hold-gil":

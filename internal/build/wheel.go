@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -59,7 +61,8 @@ func (a *Artifact) WriteWheel(dir string, meta Meta, freethreaded bool) (string,
 		{pkg + "__init__" + a.Target.Suffix(freethreaded), a.Binary, 0o755},
 		{pkg + "py.typed", nil, 0o644},
 	}
-	for sub, text := range a.Stubs {
+	for _, sub := range slices.Sorted(maps.Keys(a.Stubs)) { // the same input gives the same wheel
+		text := a.Stubs[sub]
 		if sub == "" {
 			sub = "__init__"
 		}

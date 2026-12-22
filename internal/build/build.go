@@ -2,8 +2,10 @@ package build
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,22 +26,24 @@ type Options struct {
 
 var cleanup struct {
 	sync.Mutex
-	dirs map[string]bool
+	dirs map[string]func()
 }
 
 // removeLater registers dir for Cleanup and returns a function deleting it now.
-func removeLater(dir string) func() {
+func removeLater(dir string) func() { return cleanLater(dir, func() { os.RemoveAll(dir) }) }
+
+func cleanLater(name string, clean func()) func() {
 	cleanup.Lock()
 	defer cleanup.Unlock()
 	if cleanup.dirs == nil {
-		cleanup.dirs = map[string]bool{}
+		cleanup.dirs = map[string]func(){}
 	}
-	cleanup.dirs[dir] = true
+	cleanup.dirs[name] = clean
 	return func() {
-		os.RemoveAll(dir)
+		clean()
 		cleanup.Lock()
 		defer cleanup.Unlock()
-		delete(cleanup.dirs, dir)
+		delete(cleanup.dirs, name)
 	}
 }
 
@@ -48,8 +52,36 @@ func removeLater(dir string) func() {
 func Cleanup() {
 	cleanup.Lock()
 	defer cleanup.Unlock()
-	for d := range cleanup.dirs {
-		os.RemoveAll(d)
+	for _, clean := range cleanup.dirs {
+		clean()
+	}
+}
+
+// buildDir is where the go command believes the generated sources are. Its name
+// is part of the package path, so it ends up in the binary and must not vary.
+const buildDir = ".nanogopy"
+
+// shareBuildDir creates buildDir in root and returns a function that removes it
+// unless another build, maybe in another process, still needs it. The directory
+// has only one marker file per build, which the go command ignores.
+func shareBuildDir(root string) (func(), error) {
+	dir := filepath.Join(root, buildDir)
+	for try := 0; ; try++ {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+		f, err := os.CreateTemp(dir, ".in-use-")
+		if errors.Is(err, fs.ErrNotExist) && try < 100 {
+			continue // another build has just removed the directory
+		}
+		if err != nil {
+			return nil, err
+		}
+		f.Close()
+		return cleanLater(f.Name(), func() {
+			os.Remove(f.Name())
+			os.Remove(dir) // fails if it is not empty
+		}), nil
 	}
 }
 
@@ -82,7 +114,9 @@ func Build(opts Options, t Target) (*Artifact, error) {
 	env := append(os.Environ(), "GOOS="+t.OS, "GOARCH="+t.Arch, "CGO_ENABLED=1", "CC="+cc)
 	if usesZig {
 		// Go's default -g output is large and stripped below anyway.
-		env = append(env, "CGO_CFLAGS="+strings.TrimSpace(os.Getenv("CGO_CFLAGS")+" -O2 -g0"))
+		env = append(env, "CGO_CFLAGS="+strings.TrimSpace(os.Getenv("CGO_CFLAGS")+" -O2 -g0"),
+			// zig ignores -s if -g follows, and would add paths of this computer.
+			"CGO_LDFLAGS="+strings.TrimSpace(os.Getenv("CGO_LDFLAGS")+" -O2 -g0"))
 	}
 	opts.Env = env
 	m, err := bind.Load(opts.Options)
@@ -99,40 +133,68 @@ func Build(opts Options, t Target) (*Artifact, error) {
 			return nil, err
 		}
 	}
-	// cgo needs a real directory, and it must be inside the module so that
-	// go.mod, vendoring and internal packages apply. Go ignores dot-directories.
-	src, err := os.MkdirTemp(root, ".nanogopy-")
+	// The package must be inside the module so that go.mod, vendoring and internal
+	// packages apply. Go ignores dot-directories. An overlay adds the sources, so
+	// that builds running at the same time can use the same package path.
+	done, err := shareBuildDir(root)
 	if err != nil {
 		return nil, err
 	}
+	defer done()
 	a := &Artifact{Module: m, Target: t, Stubs: gen.Stubs}
+	src := filepath.Join(tmp, "src")
 	if opts.Keep {
+		if src, err = os.MkdirTemp(root, ".nanogopy-"); err != nil {
+			return nil, err
+		}
 		a.Kept = src
-	} else {
-		defer removeLater(src)()
+	} else if err := os.Mkdir(src, 0o755); err != nil {
+		return nil, err
 	}
+	replace := map[string]string{}
 	files := rt.Files(m.UsesPy)
 	files["ngp_gen.go"], files["ngp_gen.h"] = gen.Go, gen.C
 	for name, text := range files {
 		if err := os.WriteFile(filepath.Join(src, name), []byte(text), 0o644); err != nil {
 			return nil, err
 		}
+		replace[filepath.Join(root, buildDir, name)] = filepath.Join(src, name)
+	}
+	overlay, err := json.Marshal(map[string]any{"Replace": replace})
+	if err != nil {
+		return nil, err
+	}
+	overlayFile := filepath.Join(tmp, "overlay.json")
+	if err := os.WriteFile(overlayFile, overlay, 0o644); err != nil {
+		return nil, err
 	}
 
 	bin := filepath.Join(tmp, m.Name+".bin")
-	args := []string{"build", "-buildmode=c-shared", "-trimpath", "-ldflags=-s -w", "-o", bin}
+	// The same sources should give the same binary. So leave out the state of the
+	// Git repository, and Go's build ID, which depends on the compiler's path.
+	args := []string{"build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=",
+		"-overlay", overlayFile, "-o", bin}
 	if opts.Jobs > 0 {
 		args = append(args, fmt.Sprintf("-p=%d", opts.Jobs))
 	}
 	if opts.Tags != "" {
 		args = append(args, "-tags="+opts.Tags)
 	}
-	cmd := exec.Command("go", append(args, "./"+filepath.Base(src))...)
-	cmd.Dir, cmd.Env = root, env
+	cmd := exec.Command("go", append(args, "./"+buildDir)...)
+	// With PWD, the go command keeps symbolic links in root, as the overlay does.
+	cmd.Dir, cmd.Env = root, append(env, "PWD="+root)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("go build for %s failed: %w\n%s", t, err, bytes.TrimSpace(out))
 	}
-	a.Binary, err = os.ReadFile(bin)
+	if a.Binary, err = os.ReadFile(bin); err != nil {
+		return nil, err
+	}
+	switch {
+	case t.OS == "windows":
+		err = stableDLL(a.Binary)
+	case t.OS == "darwin" && usesZig:
+		err = stableDylib(a.Binary)
+	}
 	return a, err
 }
 

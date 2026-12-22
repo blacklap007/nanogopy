@@ -1,8 +1,10 @@
 package bind
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -28,14 +30,7 @@ func TestSplitTop(t *testing.T) {
 
 func load(t *testing.T, src string, opts Options) *Module {
 	t.Helper()
-	dir := t.TempDir()
-	for name, text := range map[string]string{"go.mod": "module example.com/x\n\ngo 1.21\n", "x.go": src} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	opts.Dir, opts.Env, opts.Patterns = dir, append(os.Environ(), "GOWORK=off"), []string{"."}
-	m, err := Load(opts)
+	m, err := loadFiles(t, map[string]string{"x.go": src}, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +38,105 @@ func load(t *testing.T, src string, opts Options) *Module {
 		t.Fatal(err)
 	}
 	return m
+}
+
+func loadFiles(t *testing.T, files map[string]string, opts Options) (*Module, error) {
+	t.Helper()
+	dir := t.TempDir()
+	put := func(name, text string) {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("go.mod", "module example.com/x\n\ngo 1.21\n")
+	for name, text := range files {
+		put(name, text)
+	}
+	opts.Dir, opts.Env = dir, append(os.Environ(), "GOWORK=off")
+	if opts.Patterns == nil {
+		opts.Patterns = []string{"."}
+	}
+	return Load(opts)
+}
+
+func TestStdlibNames(t *testing.T) {
+	for name, clash := range map[string]bool{"json": true, "time": true, "cgi": true, "annotationlib": true, "test": true, "jsonx": false, "strings": false} {
+		_, err := loadFiles(t, map[string]string{"x.go": "package " + name + "\n"}, Options{})
+		if (err != nil) != clash || clash && !strings.Contains(err.Error(), "-name") {
+			t.Errorf("package %s: %v", name, err)
+		}
+		if _, err := loadFiles(t, map[string]string{"x.go": "package " + name + "\n"}, Options{Name: "mine"}); err != nil {
+			t.Errorf("package %s with another name: %v", name, err)
+		}
+		if _, err := loadFiles(t, map[string]string{"x.go": "package ok\n"}, Options{Name: name}); (err != nil) != clash {
+			t.Errorf("-name %s: %v", name, err)
+		}
+	}
+	// A submodule is only reachable through its parent, so it hides nothing.
+	files := map[string]string{"json/x.go": "package json\n", "hash/x.go": "package hash\n"}
+	m, err := loadFiles(t, files, Options{Name: "mine", Patterns: []string{"./json", "./hash"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.starNames(nil); !slices.Equal(got, []string{"GoError", "GoPanic", "go_errors", "json"}) {
+		t.Errorf("names for *: %q", got)
+	}
+}
+
+func TestStarNames(t *testing.T) {
+	m := load(t, "package x\n\nfunc Open() {}\nfunc Max() {}\nfunc Good() {}\ntype TimeoutError struct{}\n", Options{})
+	if got := m.starNames(m.Pkgs[0]); !slices.Equal(got, []string{"GoError", "GoPanic", "go_errors", "good"}) {
+		t.Errorf("names for *: %q", got)
+	}
+	stub := m.stubs()[""]
+	if !strings.Contains(stub, `__all__ = ["GoError", "GoPanic", "go_errors", "good"]`) || !strings.Contains(stub, "def open()") {
+		t.Errorf("stub:\n%s", stub)
+	}
+	if m := load(t, "package x\n\nfunc Good() {}\n", Options{}); strings.Contains(m.stubs()[""], "__all__") {
+		t.Error("__all__ although nothing is hidden")
+	}
+	m, err := loadFiles(t, map[string]string{"a/x.go": "package a\n\nfunc Map() {}\n", "b/x.go": "package b\n"},
+		Options{Patterns: []string{"./a", "./b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.starNames(m.Pkgs[0]); got == nil || len(got) != 0 {
+		t.Errorf("only a builtin name: %#v", got)
+	}
+}
+
+// Files are parsed in parallel, which must not influence the result.
+func TestStable(t *testing.T) {
+	files := map[string]string{}
+	for i := range 40 {
+		// All files have a function called same in Python; the first one wins.
+		pad := strings.Repeat("// padding\n", (i*7%5)*2000)
+		files[fmt.Sprintf("f%02d.go", i)] = fmt.Sprintf("package x\n\n%s\nfunc F%d() {}\n\n//py:name same\nfunc G%d() {}\n\ntype T%d struct{}\n", pad, i, i, i)
+	}
+	var first string
+	for i := range 8 {
+		m, err := loadFiles(t, files, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := m.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		all := g.Go + g.C + fmt.Sprint(g.Stubs, m.Skipped)
+		if i == 0 {
+			first = all
+			if !strings.Contains(fmt.Sprint(m.Skipped), "already used by G0") {
+				t.Errorf("the first file does not win: %v", m.Skipped[0])
+			}
+		} else if all != first {
+			t.Fatal("two runs gave different results")
+		}
+	}
 }
 
 // Everything that cannot be bound is reported, never silently dropped.

@@ -16,6 +16,8 @@ package e2e
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -57,6 +59,93 @@ func unzip(t *testing.T, wheel, dir string) {
 		}
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+// The same sources give the same wheel, wherever and whenever they are built.
+func TestReproducible(t *testing.T) {
+	files := map[string]string{
+		"go.mod":   "module example.com/x\n\ngo 1.21\n",
+		"a/a.go":   "package a\n\nfunc Add(x, y int) int { return x + y }\n",
+		"a/b.go":   "package a\n\ntype T struct{ X int }\n",
+		"b/b.go":   "package b\n\nfunc Up(s string) string { return s }\n",
+		"c/c.go":   "package c\n\nfunc F() {}\n",
+		"READ.txt": "",
+	}
+	targets, err := build.ParseTargets("host")
+	if err != nil {
+		t.Skip(err)
+	}
+	if zigged, err := build.ParseTargets("darwin/arm64,windows/amd64"); err == nil && os.Getenv("NANOGOPY_ZIG") != "" {
+		targets = append(targets, zigged...)
+	}
+	const copies = 4
+	sums := make([][]string, len(targets))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for i := range copies {
+		root := filepath.Join(t.TempDir(), strings.Repeat("long", i)+"dir")
+		for name, text := range files {
+			p := filepath.Join(root, name)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dir := root
+		switch i {
+		case 1: // a Git repository, with a change
+			for _, a := range [][]string{{"init", "-q"}, {"add", "go.mod"}, {"-c", "user.name=x", "-c", "user.email=x@example.com", "commit", "-qm", "x"}} {
+				cmd := exec.Command("git", a...)
+				cmd.Dir = root
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Logf("git %v: %v %s", a, err, out)
+				}
+			}
+		case 2: // a symbolic link
+			if err := os.Symlink(root, root+"-link"); err == nil {
+				dir = root + "-link"
+			}
+		}
+		for j, target := range targets {
+			// Two builds at the same time in the same directory.
+			for k := range 2 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					a, err := build.Build(build.Options{Options: bind.Options{
+						Name: "x", Dir: dir, Patterns: []string{"./a", "./b", "./c"}}, Portable: j > 0, Jobs: 2}, target)
+					if err != nil {
+						t.Errorf("%s, copy %d.%d: %v", target, i, k, err)
+						return
+					}
+					w, err := a.WriteWheel(filepath.Join(root, "dist", fmt.Sprint(k)), build.Meta{Name: "x", Version: "1"}, false)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					b, err := os.ReadFile(w)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					sums[j] = append(sums[j], fmt.Sprintf("%x", sha256.Sum256(b)))
+				}()
+			}
+		}
+		wg.Wait()
+		if _, err := os.Stat(filepath.Join(root, ".nanogopy")); err == nil {
+			t.Error("the build directory is still there")
+		}
+	}
+	for j, target := range targets {
+		if s := slices.Compact(slices.Clone(sums[j])); len(s) != 1 {
+			t.Errorf("%s: different wheels: %v", target, sums[j])
 		}
 	}
 }

@@ -135,12 +135,13 @@ func run(cmd string, args []string) error {
 	var (
 		wg      sync.WaitGroup
 		mu      sync.Mutex
-		errs    []error
+		errs    = make([]error, len(list))
+		printed = make([][]string, len(list)) // in the order of the targets
 		skipped = map[bind.Skip]bool{}
 		warned  = map[string]bool{}
 		sem     = make(chan struct{}, parallel)
 	)
-	for _, t := range list {
+	for i, t := range list {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -159,14 +160,19 @@ func run(cmd string, args []string) error {
 				if *strict && len(a.Module.Skipped) > 0 {
 					return // reported below
 				}
-				err = write(cmd, a, out, meta, *free)
+				printed[i], err = write(cmd, a, out, meta, *free)
 			}
 			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", t, err))
+				errs[i] = fmt.Errorf("%s: %w", t, err)
 			}
 		}()
 	}
 	wg.Wait()
+	for _, files := range printed {
+		for _, f := range files {
+			fmt.Println(f)
+		}
+	}
 	var lines []string
 	for s := range skipped {
 		lines = append(lines, fmt.Sprintf("skipped %s: %s", s.Name, s.Reason))
@@ -193,17 +199,15 @@ func run(cmd string, args []string) error {
 	return errors.Join(errs...)
 }
 
-func write(cmd string, a *build.Artifact, out string, meta build.Meta, free bool) error {
+// write returns the names of the files it wrote.
+func write(cmd string, a *build.Artifact, out string, meta build.Meta, free bool) ([]string, error) {
 	if a.Kept != "" {
 		fmt.Fprintln(os.Stderr, "generated sources are in", a.Kept)
 	}
 	if cmd == "build" {
 		files, err := a.WriteInPlace(out, free)
 		sort.Strings(files)
-		for _, f := range files {
-			fmt.Println(f)
-		}
-		return err
+		return files, err
 	}
 	if meta.Name == "" {
 		meta.Name = a.Module.Name
@@ -212,12 +216,13 @@ func write(cmd string, a *build.Artifact, out string, meta build.Meta, free bool
 	if free {
 		variants = append(variants, true)
 	}
+	var files []string
 	for _, ft := range variants {
 		f, err := a.WriteWheel(out, meta, ft)
 		if err != nil {
-			return err
+			return files, err
 		}
-		fmt.Println(f)
+		files = append(files, f)
 	}
-	return nil
+	return files, nil
 }

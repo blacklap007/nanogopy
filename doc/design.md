@@ -239,6 +239,9 @@ The table entry keeps the Go value alive; deallocating the Python object release
 - Two wrappers of the same pointer compare equal and hash equal, but may not be the same object under `is`.
 - A class that binds `__eq__` becomes unhashable unless it also binds `__hash__`, as in Python. Special binary methods return `NotImplemented` for foreign operand types.
 - Go can hold Python objects for as long as it likes. References are given back soon after Go's garbage collector finds them unused, or at once with `Release`.
+- A module name from Python's standard library is an error. Python would import its own module instead of an installed one, and a module built in place would hide Python's.
+- If a name in a module equals a Python builtin, the module gets an `__all__` without it. The name itself stays available.
+- Builds are reproducible. The generated package always has the path `.nanogopy`, which exists only as an overlay, so that builds can run at the same time. Go's build ID and Git stamp are left out, and in DLLs a hash replaces the linker's time stamp and build ID, which vary with zig.
 - Reference cycles running through both Go and Python are collected, except on free-threaded Python. [gc.md](gc.md) describes how.
 
 ## 9. Errors
