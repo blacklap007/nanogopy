@@ -5,6 +5,7 @@ usage: run_torture.py [scenario ...] [seconds=10] [seed=N]
 Objects freed too early show up as ReferenceError, a wrong result or a crash;
 objects freed too late as a non-zero count at the end.
 """
+import asyncio
 import datetime as dt
 import faulthandler
 import gc
@@ -18,6 +19,11 @@ import weakref
 
 import torture
 from torture import Cell, World
+
+try:
+    import trio
+except ImportError:
+    trio = None
 
 FREE_THREADED = "free-threading" in sys.version
 SCENARIOS, OPTS = {}, {"seconds": 10.0, "seed": 0}
@@ -346,6 +352,104 @@ def releases():
     until(lambda: not Node.alive or FREE_THREADED, "leaked")
 
 
+class OnAsyncio:
+    Cancelled = asyncio.CancelledError
+    sleep, run = staticmethod(asyncio.sleep), staticmethod(asyncio.run)
+
+    @staticmethod
+    async def all(f, args):
+        await asyncio.gather(*map(f, args))
+
+    @staticmethod
+    async def limit(seconds, awaitable):
+        try:
+            async with asyncio.timeout(seconds):
+                return await awaitable
+        except TimeoutError:
+            return None
+
+
+class OnTrio:
+    sleep, run = trio and staticmethod(trio.sleep), staticmethod(lambda c: trio.run(lambda: c))
+
+    @staticmethod
+    async def all(f, args):
+        async with trio.open_nursery() as n:
+            for a in args:
+                n.start_soon(f, a)
+
+    @staticmethod
+    async def limit(seconds, awaitable):
+        with trio.move_on_after(seconds):
+            return await awaitable
+
+
+@scenario
+def coroutines():
+    """Event loops in several threads, with cancellation and loops that end early."""
+    counts, w = [0, 0], World(1)
+    stop = w.collect_loop(dt.timedelta(milliseconds=20))
+
+    def loops(i):
+        rnd, lib = random.Random(OPTS["seed"] + i), (OnTrio if trio and i % 2 else OnAsyncio)
+
+        async def main():
+            stream, want = torture.numbers(), 0
+
+            async def worker(k):
+                nonlocal want
+                for _ in range(60):
+                    n = Node()
+
+                    async def back(x):
+                        await lib.sleep(rnd.choice((0, 0, 0.001)))
+                        if x % 7 == 0:
+                            raise KeyError(x)
+                        return n(x)
+
+                    n.refs.append(Cell(obj=n, fn=back))
+                    x, op = rnd.randrange(1, 100), rnd.randrange(5)
+                    delay = dt.timedelta(microseconds=rnd.choice((0, 0, 500)))
+                    try:
+                        if op == 0:
+                            r = await torture.relay_any(back, x)
+                            assert r == x + 1, r
+                        elif op == 1:  # may be cancelled at any moment
+                            r = await lib.limit(rnd.random() * 0.003, torture.relay(x, delay, back))
+                            assert r in (None, x + 1), r
+                            counts[1] += r is None
+                        elif op == 2 and k == 0:  # nothing may be lost or repeated
+                            r = await lib.limit(rnd.random() * 0.001, stream.__anext__())
+                            assert r in (None, want), (r, want)
+                            want += r is not None
+                        else:
+                            assert await torture.relay(x, delay, back) == x + 1
+                    except KeyError as e:
+                        assert e.args == (x,) and x % 7 == 0
+                    counts[0] += 1
+
+            await lib.all(worker, range(20))
+            # Leave with callbacks still running.
+            for x in range(5):
+                c = torture.relay(x + 1, dt.timedelta(0), lambda x: lib.sleep(100))
+                await lib.limit(0.0005, c)
+
+        for _ in seconds():
+            lib.run(main())
+
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(0.0002)  # more ways to interleave
+    try:
+        run_threads(4, loops)
+    finally:
+        sys.setswitchinterval(old)
+    stop()
+    w.check()
+    print("   ", counts[0], "operations,", counts[1], "cancelled", end="")
+    del w, stop
+    all_freed()
+
+
 @scenario
 def exits():
     """Interpreter exit in the middle of everything."""
@@ -356,6 +460,12 @@ def exits():
         "    while True:\n"
         "        n = t.Node(); n.refs.append(t.Cell(obj=n, fn=n)); w.swap(n); n(1)\n"
         "for _ in range(3): threading.Thread(target=loop, daemon=%s).start()\n"
+        "async def back(x): await t.asyncio.sleep(0); return x\n"
+        "async def main():\n"
+        "    async def f():\n"
+        "        while True: await t.torture.relay(1, t.dt.timedelta(0), back)\n"
+        "    await t.asyncio.gather(*(f() for _ in range(5)))\n"
+        "if os.getpid() %% 2: threading.Thread(target=t.asyncio.run, args=(main(),), daemon=True).start()\n"
         "time.sleep(%f)\n"
         "w.check()\n"
     )

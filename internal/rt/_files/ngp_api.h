@@ -92,5 +92,5 @@
 #define NGP_EXCS(X) \
   X(PyExc_TypeError) X(PyExc_ValueError) X(PyExc_OverflowError) \
   X(PyExc_RuntimeError) X(PyExc_AttributeError) X(PyExc_IndexError) \
-  X(PyExc_RecursionError) X(PyExc_ImportError) X(PyExc_BufferError) X(PyExc_ReferenceError) \
+  X(PyExc_RecursionError) X(PyExc_ImportError) X(PyExc_BufferError) X(PyExc_ReferenceError) X(PyExc_StopAsyncIteration) \
   X(PyExc_FileNotFoundError) X(PyExc_FileExistsError) X(PyExc_PermissionError) X(PyExc_TimeoutError)

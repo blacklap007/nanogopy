@@ -3,6 +3,7 @@
 package torture
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -267,3 +268,54 @@ func Many(o *py.Object, n int) []*py.Object {
 }
 
 func GC() { runtime.GC() }
+
+// Relay passes n through f after a while, from another goroutine.
+//
+//py:async
+func Relay(ctx context.Context, n int, delay time.Duration, f func(int) (int, error)) (int, error) {
+	time.Sleep(delay)
+	type result struct {
+		n   int
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		n, err := f(n)
+		ch <- result{n, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.n, r.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// RelayAny does the same with an arbitrary object, and awaits by hand.
+//
+//py:async
+func RelayAny(ctx context.Context, f, x *py.Object) (*py.Object, error) {
+	r, err := f.Call(x)
+	if err != nil {
+		return nil, err
+	}
+	return r.Await()
+}
+
+// Numbers sends 0, 1, 2... until ctx ends.
+//
+//py:async
+func Numbers(ctx context.Context) <-chan int {
+	ch := make(chan int)
+	go func() {
+		defer close(ch)
+		for i := 0; ; i++ {
+			select {
+			case ch <- i:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return ch
+}

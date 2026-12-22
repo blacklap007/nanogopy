@@ -29,16 +29,19 @@ var pysrc string
 //go:embed _files/ngp_errors.py
 var errorsPy string
 
+//go:embed _files/ngp_async.py
+var asyncPy string
+
 // Files returns the runtime sources by file name. With usesPy they include
 // support for package py, which the module must then depend on.
 func Files(usesPy bool) map[string]string {
 	files := map[string]string{
-		"ngp.h":        header,
-		"ngp_types.h":  types,
-		"ngp_api.h":    api,
-		"ngp_rt.c":     csrc,
-		"ngp_rt.go":    gosrc,
-		"ngp_errors.h": cString("go_errors_src", errorsPy),
+		"ngp.h":       header,
+		"ngp_types.h": types,
+		"ngp_api.h":   api,
+		"ngp_rt.c":    csrc,
+		"ngp_rt.go":   gosrc,
+		"ngp_py.h":    cString("ngp_errors_src", errorsPy) + cString("ngp_async_src", asyncPy),
 	}
 	if usesPy {
 		files["ngp_py.go"] = pysrc

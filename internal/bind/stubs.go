@@ -107,7 +107,11 @@ func (s *stubGen) typ(t *Type, d direction) string {
 		if t.Sig.Variadic {
 			args = "..."
 		}
-		return s.from("collections.abc", "Callable") + "[" + args + ", " + s.result(t.Sig, d) + "] | None"
+		result := s.result(t.Sig, d)
+		if d == decode { // Go accepts async callables too
+			result += " | " + s.from("collections.abc", "Awaitable") + "[" + result + "]"
+		}
+		return s.from("collections.abc", "Callable") + "[" + args + ", " + result + "] | None"
 	case KIter:
 		return s.from("collections.abc", "Iterator") + "[" + s.typ(t.Elem, d) + "]"
 	case KTuple:
@@ -175,7 +179,13 @@ func (s *stubGen) fn(indent string, f *Func) string {
 			ps = append(ps, p.Name+": "+s.typ(p.Type, decode))
 		}
 	}
-	head := fmt.Sprintf("%sdef %s(%s) -> %s:", indent, f.Name, strings.Join(ps, ", "), s.result(f.Sig, encode))
+	def, result := "def", s.result(f.Sig, encode)
+	if f.asyncIter() {
+		result = s.from("collections.abc", "AsyncIterator") + "[" + s.typ(f.Results[0].Elem, encode) + "]"
+	} else if f.Async {
+		def = "async def"
+	}
+	head := fmt.Sprintf("%s%s %s(%s) -> %s:", indent, def, f.Name, strings.Join(ps, ", "), result)
 	if doc := docstring(indent+"    ", f.Doc); doc != "" {
 		return head + "\n" + doc
 	}

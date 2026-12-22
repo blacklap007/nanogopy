@@ -40,7 +40,7 @@ struct ngp_type {
   ngp_func *fn;                 // K_FUNC returned from Go
 };
 typedef struct { const char *name; const ngp_type *type; const char *def; } ngp_param;
-enum { F_METHOD = 1, F_CTOR = 2, F_VARARGS = 4, F_HOLD_GIL = 8, F_FIELDS = 16, F_CLOSURE = 32, F_BINARY = 64 };
+enum { F_METHOD = 1, F_CTOR = 2, F_VARARGS = 4, F_HOLD_GIL = 8, F_FIELDS = 16, F_CLOSURE = 32, F_BINARY = 64, F_ASYNC = 128, F_ASYNC_ITER = 256 };
 struct ngp_func {
   const char *name, *qualname, *doc, *textsig;
   int32_t thunk, cls, mod, flags, nparams;

@@ -15,6 +15,7 @@ const (
 	OpValue
 	OpStr
 	OpImport
+	OpAwait
 )
 
 // Ref is implemented by the extension module's runtime.

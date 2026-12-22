@@ -316,7 +316,11 @@ func (g *goGen) addThunk(f *Func) {
 		args = append(args, a)
 	}
 	if f.Ctx {
-		b.WriteString("c.withContext(func(ctx context.Context) {\n")
+		with := "withContext"
+		if f.asyncIter() {
+			with = "iterContext"
+		}
+		fmt.Fprintf(&b, "c.%s(func(ctx context.Context) {\n", with)
 	}
 	results := f.Results
 	var rs []string

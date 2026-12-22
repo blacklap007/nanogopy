@@ -152,6 +152,7 @@ The same freeze did not appear in about 1,700 process runs on Go 1.27.5. That is
 | `finalizers` | `__del__` and weakref callbacks that resurrect objects, raise, collect and build new cycles |
 | `releases` | `Release` while other goroutines are about to use the object |
 | `scale` | Chains, dense graphs and large fan-out; checks that the time stays about linear |
+| `coroutines` | asyncio and trio loops in several threads, with random cancellation and loops that end early |
 | `exits` | Interpreter exit in the middle of all this |
 
 Results:
@@ -161,10 +162,14 @@ Results:
 | Linux amd64: 3.12, 3.13, 3.14 and 3.15 | All scenarios pass |
 | Linux amd64: free-threaded 3.15 | All pass; `graphs` uses graphs without cycles there, and `finalizers` has no garbage to finalize |
 | Windows amd64: Python 3.13 under Wine | All pass; `frequent` and `scale` not run |
-| Linux arm64, emulated: 3.14, 3.15 and free-threaded 3.15 | `churn`, `graphs`, `releases` and `exits` pass on 3.14; `finalizers` on 3.15; `graphs` and `releases` on free-threaded 3.15. Others not run |
+| Linux arm64, emulated: 3.14, 3.15 and free-threaded 3.15 | `churn`, `graphs`, `releases`, `exits` and a shortened `coroutines` pass on 3.14; `finalizers` on 3.15; `graphs`, `releases` and `coroutines` on free-threaded 3.15. Others not run |
 | Debug builds of Python 3.12, 3.14 and 3.15, with Go's `clobberfree` | `churn`, `frequent`, `graphs` and `finalizers` pass (before the timer in section 5 was added) |
-| Go's race detector | No races reported in `churn`, `graphs`, `finalizers` and `releases` |
+| Go's race detector | No races reported in `churn`, `graphs`, `finalizers`, `releases` and `coroutines`, in short runs. See below |
 | Five faults planted in the collector, one at a time | All detected |
+
+The race detector (Go 1.27.1) cannot check long runs of a shared library. It aborts with `ThreadSanitizer: failed to restore address`
+after about a million operations, also for a correct 30-line library without nanogopy, but not for the same code as an executable.
+Such a run proves nothing either way.
 
 Freeing can take more than one collection because Go may briefly see a stale pointer. That delays freeing but never makes
 it premature.

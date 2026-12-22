@@ -373,13 +373,13 @@ class ErrorTranslation(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "go_errors"):
                 top.go_errors(bad)
 
-        async def coro():
-            pass
-
         def gen():
             yield
 
-        for f in (coro, gen):
+        async def agen():
+            yield
+
+        for f in (gen, agen):
             with self.assertRaisesRegex(TypeError, "not supported"):
                 top.go_errors({KeyError: k.ErrNotFound})(f)
 

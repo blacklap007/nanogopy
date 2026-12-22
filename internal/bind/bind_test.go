@@ -115,6 +115,46 @@ func (*T) M(n int, f func() bool) {}
 	}
 }
 
+func TestAsync(t *testing.T) {
+	m := load(t, `package x
+
+import ("context"; "iter")
+
+type T struct{}
+//py:async
+func NewT() *T { return nil }
+//py:async
+func (*T) String() string { return "" }
+//py:async
+//py:hold-gil
+func Hold() {}
+//py:async
+func NoCtx() {}
+//py:async
+func Good(ctx context.Context) error { return nil }
+//py:async
+func Items() (iter.Seq[int], error) { return nil, nil }
+`, Options{})
+	skipped := map[string]bool{}
+	for _, s := range m.Skipped {
+		skipped[s.Name] = strings.Contains(s.Reason, "//py:async cannot")
+	}
+	for _, n := range []string{"x.NewT", "x.T.String", "x.Hold"} {
+		if !skipped[n] {
+			t.Errorf("%s was not refused: %v", n, m.Skipped)
+		}
+	}
+	if len(m.Warnings) != 1 || !strings.Contains(m.Warnings[0], "x.NoCtx") {
+		t.Errorf("want one warning, for NoCtx: %q", m.Warnings)
+	}
+	stub := m.stubs()[""]
+	for _, s := range []string{"async def good() -> None", "\ndef items() -> _AsyncIterator[int]"} {
+		if !strings.Contains(stub, s) {
+			t.Errorf("no %q in\n%s", s, stub)
+		}
+	}
+}
+
 func TestGoNames(t *testing.T) {
 	m := load(t, "package x\n\ntype Mode int\nconst ModeFast Mode = 1\nconst MaxSize = 3\nfunc DoIt(fooBar int) {}\n", Options{GoNames: true})
 	if m.Funcs[0].Name != "DoIt" || m.Funcs[0].Params[0].Name != "fooBar" || m.Enums[0].Members[0].Name != "ModeFast" || m.Consts[0].Name != "MaxSize" {

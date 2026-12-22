@@ -9,6 +9,8 @@
 //	linux/arm64    = qemu-aarch64 /opt/arm64/bin/python3
 //	windows/amd64  = wine C:\python\python.exe
 //
+// Tests for trio and uvloop run if those are installed or in PYTHONPATH.
+//
 // NANOGOPY_TORTURE=20 also runs each scenario of tests/torture for 20 seconds.
 package e2e
 
@@ -60,7 +62,8 @@ func unzip(t *testing.T, wheel, dir string) {
 }
 
 func TestPython(t *testing.T) {
-	run(t, "kitchen", []string{"./examples/kitchen", "./examples/kitchen/shapes", "./examples/feed"}, "tests/test_kitchen.py")
+	run(t, "kitchen", []string{"./examples/kitchen", "./examples/kitchen/shapes", "./examples/feed", "./examples/aio"}, "tests/test_kitchen.py")
+	run(t, "kitchen", []string{"./examples/kitchen", "./examples/aio"}, "tests/test_async.py")
 }
 
 func TestTorture(t *testing.T) {
@@ -128,7 +131,7 @@ func run(t *testing.T, module string, pkgs []string, script string, args ...stri
 			// Run from the wheel directory; Windows builds of Python may ignore PYTHONPATH.
 			c := exec.Command(cmd[0], slices.Concat(cmd[1:], []string{filepath.Base(script)}, args)...)
 			c.Dir = dir
-			c.Env = append(os.Environ(), "PYTHONPATH="+dir, "PYTHONDONTWRITEBYTECODE=1")
+			c.Env = append(os.Environ(), "PYTHONPATH="+dir+string(os.PathListSeparator)+os.Getenv("PYTHONPATH"), "PYTHONDONTWRITEBYTECODE=1")
 			out, err := c.CombinedOutput()
 			t.Logf("%s", out)
 			if err != nil {

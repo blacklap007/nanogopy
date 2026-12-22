@@ -175,7 +175,7 @@ ordinary call allocates nothing in C.
 | struct `T`, `*T` | class `T` | Wraps a Go pointer; `nil` ↔ `None` |
 | Named ints/strings with constants | `IntEnum` / `StrEnum` | |
 | Interface in a bound package | class | Accepts Go objects, or Python objects with matching methods |
-| `func(...)` | callable | Both directions; may be stored and called later |
+| `func(...)` | callable, also `async def` | Both directions; may be stored and called later |
 | `*py.Object` | any object | A reference Go owns; see [gc.md](gc.md) |
 | `iter.Seq`, `iter.Seq2`, `<-chan T` | iterator | Results only |
 | `time.Time`, `time.Duration` | `datetime`, `timedelta` | Truncated to microseconds |
@@ -201,6 +201,7 @@ Anything unsupported is **skipped with a printed reason**. `-strict` makes that 
 //py:borrow data            // slice aliases Python's buffer for this call, read-only
 //py:inout data             // same, writable
 //py:return memoryview      // numeric slice as a buffer instead of a list
+//py:async                  // awaited by Python; see async.md
 //py:hold-gil
 //py:skip
 ```
@@ -299,7 +300,8 @@ replacement for it, also not in 3.15. This is why the GIL build is the default. 
 2. One Python test suite over a feature-complete example package, on 3.12, 3.13, 3.14, 3.15 and 3.15 free-threaded.
 3. Leak, multi-thread, fork and Ctrl-C tests.
 4. A torture suite for references between the two heaps; see [gc.md](gc.md).
-5. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows. `linux/arm64` was tested by copying the wheels into an ARM64 virtual machine. Both musl targets fail to load.
+5. A suite for awaiting in both directions, with asyncio, uvloop and trio; see [async.md](async.md). Set `NANOGOPY_SLOW=10` to relax its time limits on emulators.
+6. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows. `linux/arm64` was tested by copying the wheels into an ARM64 virtual machine. Both musl targets fail to load.
 
 ## 13. Decisions
 

@@ -55,6 +55,13 @@ func (o *Object) CallMethod(name string, args ...any) (*Object, error) {
 	return o.do(OpCall, name, args)
 }
 
+// Await runs an awaitable, such as the result of calling an async function, on
+// a Python event loop and waits for its result. It uses the asyncio or trio
+// loop that was running when Go received the object, or the object this one
+// was obtained from. If the coroutine is cancelled, errors.Is reports the error
+// as context.Canceled.
+func (o *Object) Await() (*Object, error) { return o.do(OpAwait, "", nil) }
+
 // Attr returns an attribute.
 func (o *Object) Attr(name string) (*Object, error) { return o.do(OpGetAttr, name, nil) }
 

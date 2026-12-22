@@ -91,10 +91,20 @@ func (r *pyRef) Do(op py.Op, name string, args []any) (out py.Ref, v any, err er
 	case py.OpSetAttr:
 	default:
 		if x := k.getRef(); x != nil {
+			if x.loop == nil {
+				x.loop = r.eventLoop()
+			}
 			out = x
 		}
 	}
 	return out, v, nil
+}
+
+func (r *pyRef) eventLoop() *pyRef {
+	if r == nil {
+		return nil
+	}
+	return r.loop
 }
 
 // Release implements py.Ref.

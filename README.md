@@ -70,6 +70,7 @@ Comments on the Go side adjust the result:
 //py:borrow data           // read a buffer in place, without copying
 //py:inout data            // modify a buffer in place
 //py:return memoryview     // return a numeric slice as a buffer
+//py:async                 // await it, or use it with "async for"
 //py:hold-gil              // for very short functions that never block
 //py:skip                  // do not expose
 ```
@@ -134,6 +135,32 @@ resolve("a", lookup)
 - `errors.As` with a `*py.Error` gives the class name, message, traceback and the exception itself.
 - With several packages in one module, `go_errors` is in the top-level module.
 
+## Async
+
+Mark a Go function with `//py:async` to await it. It runs in a goroutine while the event loop continues, and cancelling the
+Python task cancels its context:
+
+```go
+//py:async
+func Fetch(ctx context.Context, url string) (string, error)
+
+//py:async
+func Ticks(ctx context.Context) <-chan int // or iter.Seq
+```
+
+```python
+pages = await asyncio.gather(*(mod.fetch(u) for u in urls))
+
+async for tick in mod.ticks():
+    ...
+```
+
+Callbacks may be `async def` without any change in Go. They run on the event loop that was running when the callback
+was passed to Go, and only the calling goroutine waits. `go_errors` works on `async def` too.
+
+This works with asyncio, compatible loops such as uvloop, and trio. Other event loops get a `RuntimeError`.
+See [doc/async.md](doc/async.md) and [examples/aio](examples/aio/aio.go).
+
 ## Things to know
 
 - **Slices and maps are copied.** `obj.items.append(x)` changes a copy; assign the whole list instead. Nested structs are not copied.
@@ -142,6 +169,7 @@ resolve("a", lookup)
 - **A panic in a goroutine you start ends the process**, as in any Go program. This includes a Python callback that raises there, if its Go type has no `error` result.
 - **Naive `datetime` values mean local time.** On Windows, Python cannot convert those before 1970; pass timezone-aware values.
 - **Two wrappers of one Go object** are equal (`==`) but not identical (`is`).
+- **Do not wait for async callbacks in a blocking call on the event loop.** Go gets an error instead of a deadlock: at once, or after 10 s if another goroutine makes the callback. Mark the Go function `//py:async`.
 - **References from Go to Python** are returned after Go's garbage collector runs, so objects may live a little longer than expected. `Release` on a `*py.Object` returns one at once.
 - **Cycles through both languages** are freed by `gc.collect()` and Python's automatic collections. This pauses Python for one Go garbage collection.
 - **On free-threaded Python, cycles through both languages are never freed.** See [below](#free-threaded-python).

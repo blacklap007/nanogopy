@@ -138,6 +138,88 @@ func guardTick() {
 	}
 }
 
+// ------------------------------------------------------------ waiting for the GIL
+
+// A goroutine that is in Python, or waits for the GIL in C, occupies an OS
+// thread, and Go ends the process when there are 10000 of them. So only a few
+// wait in C, and the others wait here.
+//
+// Goroutines that are in Python cannot have a strict limit: they may be blocked
+// until another callback has run. But most are there because they lost the GIL
+// for a moment. So above maxInside, others follow slowly.
+const (
+	maxWaiting = 32
+	maxInside  = 256 // including those that wait
+)
+
+var gate struct {
+	mu    sync.Mutex
+	queue []chan struct{}
+	open  atomic.Bool // openGate is running; changed with mu held
+}
+
+// toPython must be called once before each call to a C function that takes the
+// GIL. The C function counts ngp_gil_waiting down when it has the GIL.
+func toPython() {
+	crossing()
+	n, inside := (*int32)(unsafe.Pointer(&C.ngp_gil_waiting)), (*int32)(unsafe.Pointer(&C.ngp_attached))
+	if !gate.open.Load() { // else queue up, or those in the queue might starve
+		if atomic.AddInt32(n, 1) <= maxWaiting && atomic.LoadInt32(inside) < maxInside {
+			return
+		}
+		atomic.AddInt32(n, -1)
+	}
+	// This may be the thread that holds the GIL, which all others wait for: a
+	// //py:hold-gil function can call a callback that was stored earlier.
+	if atomic.LoadInt32((*int32)(unsafe.Pointer(&C.ngp_gil_held))) > 0 {
+		atomic.AddInt32(n, 1)
+		return
+	}
+	ch := make(chan struct{})
+	gate.mu.Lock()
+	gate.queue = append(gate.queue, ch)
+	if !gate.open.Load() {
+		gate.open.Store(true)
+		go openGate()
+	}
+	gate.mu.Unlock()
+	<-ch
+}
+
+// openGate lets goroutines through until the queue is empty.
+func openGate() {
+	const shortest, longest = 50 * time.Microsecond, time.Millisecond
+	n, inside := (*int32)(unsafe.Pointer(&C.ngp_gil_waiting)), (*int32)(unsafe.Pointer(&C.ngp_attached))
+	pause := shortest
+	for {
+		pause = min(2*pause, longest)
+		gate.mu.Lock()
+		for len(gate.queue) > 0 {
+			// Those let through may not have been counted as inside yet.
+			waiting := atomic.LoadInt32(n)
+			full := atomic.LoadInt32(inside)+waiting >= maxInside
+			if waiting >= maxWaiting || full && (waiting > 0 || pause < longest) {
+				break
+			}
+			atomic.AddInt32(n, 1)
+			close(gate.queue[0])
+			gate.queue = gate.queue[1:]
+			if full {
+				break
+			}
+			pause = shortest
+		}
+		if len(gate.queue) == 0 {
+			gate.queue = nil
+			gate.open.Store(false)
+			gate.mu.Unlock()
+			return
+		}
+		gate.mu.Unlock()
+		time.Sleep(pause)
+	}
+}
+
 // ------------------------------------------------------------------- dispatch
 
 // call is the state of one C->Go call: a read cursor over the arguments and
@@ -149,7 +231,9 @@ type call struct {
 	errcls int
 	exc    unsafe.Pointer
 	box    *holdBox
-	noPin  bool // arguments may alias Python memory, so results must be copied
+	noPin  bool            // arguments may alias Python memory, so results must be copied
+	ctx    context.Context // set if Python awaits the call
+	stop   func()          // cancels the context of an iterator
 }
 
 // holdBox keeps things alive until C has consumed the reply.
@@ -179,12 +263,23 @@ var callPool = sync.Pool{New: func() any { return new(call) }}
 func ngp_dispatch(fn C.int32_t, f *C.ngp_frame) {
 	crossing()
 	c := callPool.Get().(*call)
+	c.open(f)
+	c.run(int(fn))
+	c.close(f)
+	*c = call{}
+	callPool.Put(c)
+}
+
+func (c *call) open(f *C.ngp_frame) {
 	*c = call{
 		p:      unsafe.Pointer(f.in),
 		buf:    unsafe.Slice((*byte)(unsafe.Pointer(f.out)), int(f.out_cap))[:0],
 		errcls: -1,
 	}
-	c.run(int(fn))
+}
+
+// close hands the reply to C.
+func (c *call) close(f *C.ngp_frame) {
 	if n := len(c.buf); n > int(f.out_cap) {
 		p := C.ngp_alloc(C.size_t(n))
 		copy(unsafe.Slice((*byte)(p), n), c.buf)
@@ -196,8 +291,48 @@ func ngp_dispatch(fn C.int32_t, f *C.ngp_frame) {
 	if c.box != nil {
 		f.hold = C.uint64_t(newHandle(unsafe.Pointer(c.box)))
 	}
-	*c = call{}
-	callPool.Put(c)
+}
+
+// Calls that Python awaits, by number. See doc/async.md.
+var ops struct {
+	last atomic.Uint64
+	all  sync.Map // uint64 -> context.CancelFunc
+}
+
+//export ngp_start
+func ngp_start(op unsafe.Pointer, fn C.int32_t, f *C.ngp_frame) C.uint64_t {
+	crossing()
+	id := ops.last.Add(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	ops.all.Store(id, cancel)
+	go func() {
+		c := new(call)
+		c.open(f)
+		c.ctx = ctx
+		finished := false
+		defer func() {
+			ops.all.Delete(id)
+			cancel()
+			if !finished {
+				c.buf, c.status = c.buf[:0], C.NGP_ERROR
+				c.str("the goroutine was ended by runtime.Goexit")
+			}
+			c.close(f)
+			toPython()
+			C.ngp_finish(op)
+		}()
+		c.run(int(fn))
+		finished = true
+	}()
+	return C.uint64_t(id)
+}
+
+//export ngp_cancel
+func ngp_cancel(id C.uint64_t) {
+	crossing()
+	if cancel, ok := ops.all.Load(uint64(id)); ok {
+		cancel.(context.CancelFunc)()
+	}
 }
 
 //export ngp_unhold
@@ -539,7 +674,8 @@ func (c *call) any(v any) {
 // explicit release.
 type pyRef struct {
 	e      *refEntry
-	shadow *node // set only while the cross-heap collector runs
+	shadow *node  // set only while the cross-heap collector runs
+	loop   *pyRef // the event loop on which its coroutines run, or nil
 }
 
 // refEntry is the ownership record of a pyRef. It outlives the pyRef.
@@ -620,10 +756,23 @@ func (c *call) sendRef(r *pyRef) {
 	c.put(uint64(uintptr(r.e.obj)))
 }
 func (c *call) getRef() *pyRef {
-	if p := c.ptr(); p != nil {
-		return newRef(p)
+	p := c.ptr()
+	if p == nil {
+		return nil
 	}
-	return nil
+	r := newRef(p)
+	if l := c.ptr(); l != nil {
+		r.loop = newRef(l)
+	}
+	return r
+}
+
+// loopPtr is valid for as long as r is reachable.
+func (r *pyRef) loopPtr() unsafe.Pointer {
+	if r == nil || r.loop == nil {
+		return nil
+	}
+	return r.loop.e.obj
 }
 
 // pyError is a Python exception travelling through Go code. If it gets back
@@ -661,9 +810,10 @@ func (k *callback) invoke(r *pyRef, id int) error {
 	if !r.e.acquire() {
 		return errors.New("the Python object was released")
 	}
-	crossing()
-	C.ngp_callback(r.e.obj, C.int32_t(id), (*C.uint8_t)(&k.buf[0]), &k.ret)
+	toPython()
+	C.ngp_callback(r.e.obj, r.loopPtr(), C.int32_t(id), (*C.uint8_t)(&k.buf[0]), &k.ret)
 	r.e.drop()
+	k.await(r)
 	runtime.KeepAlive(r)
 	return k.result()
 }
@@ -676,9 +826,173 @@ func (k *callback) object(r *pyRef, op int, name string) error {
 	}
 	s := C.CString(name)
 	defer C.free(unsafe.Pointer(s))
-	crossing()
-	C.ngp_object(target, C.int32_t(op), s, (*C.uint8_t)(&k.buf[0]), &k.ret)
+	toPython()
+	C.ngp_object(target, r.loopPtr(), C.int32_t(op), s, (*C.uint8_t)(&k.buf[0]), &k.ret)
+	k.await(r)
+	runtime.KeepAlive(r)
 	return k.result()
+}
+
+// waiter is a goroutine that waits for a coroutine.
+type waiter struct {
+	ch    chan C.ngp_ret
+	ref   *pyRef // the callback; nil until the goroutine has got here
+	since time.Time
+}
+
+// All waiters by number. The value is nil if the goroutine was told to give up
+// although a result may still come.
+var waits struct {
+	mu       sync.Mutex
+	all      map[uint64]*waiter
+	watching bool
+}
+
+// getWaiter must be called with waits.mu held. The result can arrive before
+// the goroutine that wants it.
+func getWaiter(id uint64) *waiter {
+	w, ok := waits.all[id]
+	if !ok {
+		if waits.all == nil {
+			waits.all = map[uint64]*waiter{}
+		}
+		w = &waiter{ch: make(chan C.ngp_ret, 1)}
+		waits.all[id] = w
+	}
+	return w
+}
+
+//export ngp_deliver
+func ngp_deliver(id C.uint64_t, r *C.ngp_ret) {
+	crossing()
+	waits.mu.Lock()
+	w := getWaiter(uint64(id))
+	if w == nil {
+		delete(waits.all, uint64(id))
+	} else {
+		w.ch <- *r
+	}
+	waits.mu.Unlock()
+	if w == nil {
+		if r.exc != nil {
+			C.ngp_defer_decref(r.exc)
+		}
+		C.ngp_ret_free(r)
+	}
+}
+
+// await waits for the coroutine that the callback started, if any.
+func (k *callback) await(r *pyRef) {
+	if k.ret.failed != 3 {
+		return
+	}
+	id := uint64(k.ret.wait)
+	waits.mu.Lock()
+	w := getWaiter(id)
+	w.ref, w.since = r, time.Now()
+	if !waits.watching {
+		waits.watching = true
+		go watchLoops()
+	}
+	waits.mu.Unlock()
+	k.ret = <-w.ch
+	waits.mu.Lock()
+	if waits.all[id] == w {
+		delete(waits.all, id)
+	}
+	waits.mu.Unlock()
+}
+
+// How long an event loop may be stuck in one call to Go before callbacks that
+// need the loop fail.
+const stuckAfter = 10 * time.Second
+
+// watchLoops runs while there are waiters, and makes them fail if their event
+// loop cannot run the coroutine any more. It needs the GIL once per second and
+// event loop, however many waiters there are.
+func watchLoops() {
+	type status struct {
+		state C.int64_t
+		since time.Time
+	}
+	stuck := map[unsafe.Pointer]status{}
+	for {
+		time.Sleep(time.Second)
+		loops := map[unsafe.Pointer]map[uint64]*waiter{}
+		waits.mu.Lock()
+		for id, w := range waits.all {
+			if w == nil || w.ref == nil {
+				continue
+			}
+			p := w.ref.loopPtr() // w keeps it valid
+			if loops[p] == nil {
+				loops[p] = map[uint64]*waiter{}
+			}
+			loops[p][id] = w
+		}
+		if len(loops) == 0 {
+			waits.watching = false
+			waits.mu.Unlock()
+			return
+		}
+		waits.mu.Unlock()
+		for p := range stuck {
+			if loops[p] == nil {
+				delete(stuck, p)
+			}
+		}
+		for p, ws := range loops {
+			state, now := loopCall(p, "check", 0), time.Now()
+			if stuck[p].state != state {
+				stuck[p] = status{state, now}
+			}
+			switch {
+			case state == -1:
+				giveUp(ws, 1, false, "the event loop of the Python callback was closed")
+			case state == -2:
+				giveUp(ws, 2, false, "Python is shutting down")
+			case state > 0 && now.Sub(stuck[p].since) >= stuckAfter:
+				for id, w := range ws {
+					if now.Sub(w.since) < stuckAfter {
+						delete(ws, id)
+					}
+				}
+				for id := range giveUp(ws, 1, true, "deadlock: the event loop of the Python callback is blocked by a call to Go; "+
+					"mark that Go function //py:async, or call it with asyncio.to_thread") {
+					loopCall(p, "abandon", id)
+				}
+			}
+			for _, w := range ws {
+				runtime.KeepAlive(w)
+			}
+		}
+	}
+}
+
+// giveUp makes the waiters fail that have no result yet, and returns them.
+func giveUp(ws map[uint64]*waiter, failed C.int32_t, late bool, msg string) map[uint64]*waiter {
+	waits.mu.Lock()
+	defer waits.mu.Unlock()
+	for id, w := range ws {
+		if waits.all[id] != w || len(w.ch) > 0 { // just in time
+			delete(ws, id)
+			continue
+		}
+		if late {
+			waits.all[id] = nil // for ngp_deliver
+		} else {
+			delete(waits.all, id)
+		}
+		w.ch <- C.ngp_ret{failed: failed, errcls: -1, msg: C.CString(msg)}
+	}
+	return ws
+}
+
+func loopCall(loop unsafe.Pointer, method string, id uint64) C.int64_t {
+	s := C.CString(method)
+	defer C.free(unsafe.Pointer(s))
+	toPython()
+	return C.ngp_loop_call(loop, s, C.uint64_t(id))
 }
 
 func (k *callback) result() error {
@@ -704,6 +1018,8 @@ func (k *callback) result() error {
 		e.is = append(e.is, fs.ErrExist)
 	case C.NGP_PERMISSION:
 		e.is = append(e.is, fs.ErrPermission)
+	case C.NGP_CANCELED:
+		e.is = append(e.is, context.Canceled)
 	case C.NGP_TIMEOUT:
 		e.is = append(e.is, context.DeadlineExceeded, os.ErrDeadlineExceeded)
 	}
@@ -745,7 +1061,8 @@ type probe struct {
 	node   weak.Pointer[node]
 }
 
-// snapshot is the list of references C is working on. Guarded by the GIL.
+// snapshot is the list of references C is working on. The GIL orders collections,
+// but Go cannot know that, so refs.mu guards the variable as well.
 var snapshot []*refEntry
 
 //export ngp_ref_count
@@ -784,7 +1101,7 @@ func slot(h uint64) *unsafe.Pointer {
 // Go values. No pointer to a node may remain on the stack after it returns.
 //
 //go:noinline
-func mirror(g *C.ngp_graph) []probe {
+func mirror(g *C.ngp_graph, entries []*refEntry) []probe {
 	nodes := make([]*node, int(g.nnodes))
 	for i := range nodes {
 		nodes[i] = new(node) // one by one: a shared array would live or die as a whole
@@ -794,9 +1111,9 @@ func mirror(g *C.ngp_graph) []probe {
 		n := nodes[from[i]]
 		n.out = append(n.out, nodes[to[i]])
 	}
-	for i, x := range unsafe.Slice(g.ref_node, len(snapshot)) {
+	for i, x := range unsafe.Slice(g.ref_node, len(entries)) {
 		if x >= 0 {
-			if r := snapshot[i].ref.Value(); r != nil {
+			if r := entries[i].ref.Value(); r != nil {
 				r.shadow = nodes[x]
 			}
 		}
@@ -817,7 +1134,10 @@ func mirror(g *C.ngp_graph) []probe {
 //export ngp_gc_run
 func ngp_gc_run(g *C.ngp_graph) {
 	crossing()
-	probes := mirror(g)
+	refs.mu.Lock()
+	entries := snapshot
+	refs.mu.Unlock()
+	probes := mirror(g, entries)
 	// Not on this thread, which belongs to Python: gopy saw heap corruption then.
 	done := make(chan struct{})
 	go func() {
@@ -839,20 +1159,30 @@ func ngp_gc_run(g *C.ngp_graph) {
 			hs[i] = 0
 		}
 	}
-	for _, e := range snapshot {
+	for _, e := range entries {
 		if r := e.ref.Value(); r != nil {
 			r.shadow = nil
 		} else {
 			e.release() // before its cleanup gets to run
 		}
 	}
+	refs.mu.Lock()
 	snapshot = nil
+	refs.mu.Unlock()
 }
 
 // ------------------------------------------- blocking calls, context, iterators
 
 // recv receives from ch while letting Python handle signals such as Ctrl-C.
-func recv[T any](ch <-chan T) (v T, ok bool, exc *pyError) {
+// If Python awaits the call, ctx is set and ends the wait instead.
+func recv[T any](ctx context.Context, ch <-chan T) (v T, ok bool, exc *pyError) {
+	if ctx != nil {
+		select {
+		case v, ok = <-ch:
+		case <-ctx.Done():
+		}
+		return
+	}
 	select {
 	case v, ok = <-ch:
 		return
@@ -865,6 +1195,7 @@ func recv[T any](ch <-chan T) (v T, ok bool, exc *pyError) {
 		case v, ok = <-ch:
 			return
 		case <-t.C:
+			toPython()
 			if p := C.ngp_check_signals(); p != nil {
 				return v, false, &pyError{ref: newRef(p), msg: "interrupted"}
 			}
@@ -875,6 +1206,10 @@ func recv[T any](ch <-chan T) (v T, ok bool, exc *pyError) {
 // withContext runs f with a context that is cancelled by a Python signal
 // handler raising an exception (KeyboardInterrupt).
 func (c *call) withContext(f func(context.Context)) {
+	if c.ctx != nil {
+		f(c.ctx)
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan *captured, 1)
@@ -883,7 +1218,7 @@ func (c *call) withContext(f func(context.Context)) {
 		defer func() { done <- cp }()
 		cp = protect(func() { f(ctx) })
 	}()
-	cp, _, exc := recv(done)
+	cp, _, exc := recv(nil, done)
 	if exc != nil {
 		cancel()
 		<-done
@@ -929,11 +1264,32 @@ func ngp_iter_close(h C.uint64_t) {
 	}
 }
 
-func (c *call) iter(b *iterBox) { c.put(newHandle(unsafe.Pointer(b))) }
+func (c *call) iter(b *iterBox) {
+	if cancel := c.stop; cancel != nil {
+		if stop := b.stop; stop != nil {
+			b.stop = func() { cancel(); stop() }
+		} else {
+			b.stop = cancel
+		}
+		runtime.AddCleanup(b, func(cancel func()) { cancel() }, cancel)
+	}
+	c.put(newHandle(unsafe.Pointer(b)))
+}
+
+// iterContext calls f with a context that lives as long as the iterator that f
+// returns to Python.
+func (c *call) iterContext(f func(context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c.stop = cancel
+	f(ctx)
+	if c.status != C.NGP_OK {
+		cancel()
+	}
+}
 
 func iterChan[T any](ch <-chan T, enc func(*call, T)) *iterBox {
 	return &iterBox{next: func(c *call) bool {
-		v, ok, exc := recv(ch)
+		v, ok, exc := recv(c.ctx, ch)
 		if exc != nil {
 			panic(exc)
 		}
@@ -986,7 +1342,7 @@ func iterSeq[T any](seq func(func(T) bool), enc func(*call, T)) *iterBox {
 				return false
 			}
 			state = 2
-			v, ok, exc := recv(out)
+			v, ok, exc := recv(c.ctx, out)
 			if exc != nil {
 				panic(exc) // the request stays pending
 			}

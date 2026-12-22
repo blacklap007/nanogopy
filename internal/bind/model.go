@@ -141,8 +141,14 @@ type Func struct {
 	Class     *Class
 	HoldGIL   bool
 	NoPin     bool
+	Async     bool // Python awaits it, or iterates over it with async for
 	Closure   *Type
 	Thunk     int
+}
+
+// asyncIter reports whether the result is for "async for" instead of "await".
+func (f *Func) asyncIter() bool {
+	return f.Async && len(f.Results) == 1 && f.Results[0].Kind == KIter
 }
 
 func (m *Module) skip(name, format string, args ...any) {
@@ -564,6 +570,9 @@ func (m *Module) addFunc(p *Pkg, o *types.Func) {
 		r := f.Results[0]
 		if (r.Kind == KClass) && r.Class.Obj.Name() == t && r.Class.Pkg == p && r.Class.Iface == nil {
 			f.Kind, f.Class, f.Name = KindCtor, r.Class, "__init__"
+			if !m.asyncAllowed(f, qual(p, o)) {
+				return
+			}
 			r.Class.hasCtor = true
 			r.Class.names["__init__"] = o.Name()
 			f.Results = nil
@@ -572,9 +581,25 @@ func (m *Module) addFunc(p *Pkg, o *types.Func) {
 		}
 	}
 	f.Name = m.pyName(o)
-	if m.claim(p.names, f.Name, o.Name()) {
+	if m.asyncAllowed(f, qual(p, o)) && m.claim(p.names, f.Name, o.Name()) {
 		m.Funcs = append(m.Funcs, f)
 	}
+}
+
+// asyncAllowed checks a //py:async directive once the Python name is known.
+func (m *Module) asyncAllowed(f *Func, label string) bool {
+	if !f.Async {
+		return true
+	}
+	if strings.HasPrefix(f.Name, "__") {
+		m.skip(label, "//py:async cannot be used on constructors and special methods")
+		return false
+	}
+	if !f.Ctx && !f.asyncIter() {
+		m.Warnings = append(m.Warnings, label+": //py:async without a context.Context parameter; "+
+			"cancelling the Python task does not stop it")
+	}
+	return true
 }
 
 // finishFunc converts the signature and applies directives.
@@ -610,6 +635,11 @@ func (m *Module) finishFunc(f *Func, o types.Object, sig *types.Signature, label
 				if p.Type.callsPython() {
 					return bad("//py:hold-gil cannot be combined with callbacks")
 				}
+			}
+		case "async":
+			f.Async = true
+			if _, ok := dir["hold-gil"]; ok {
+				return bad("//py:async cannot be combined with //py:hold-gil")
 			}
 		case "default":
 			for _, kv := range splitTop(val, ',') {
@@ -700,7 +730,7 @@ func (m *Module) addMembers(c *Class) {
 		if o.Name() == "String" && len(f.Params) == 0 && len(f.Results) == 1 && f.Results[0].Kind == KStr {
 			f.Name = "__str__"
 		}
-		if m.claim(c.names, f.Name, o.Name()) {
+		if m.asyncAllowed(f, label+"."+o.Name()) && m.claim(c.names, f.Name, o.Name()) {
 			m.Funcs = append(m.Funcs, f)
 		}
 	}

@@ -126,6 +126,8 @@ func (g *goGen) generateC(fields map[*Field]fieldThunks) string {
 		add(f.Variadic, "F_VARARGS")
 		add(f.HoldGIL, "F_HOLD_GIL")
 		add(f.Kind == KindMethod && binaryOps[f.Name], "F_BINARY")
+		add(f.Async && !f.asyncIter(), "F_ASYNC")
+		add(f.asyncIter(), "F_ASYNC_ITER")
 		add(len(flags) == 0, "0")
 		cls, qual, params := -1, f.Name, "NULL"
 		if f.Class != nil {

@@ -144,8 +144,14 @@ void *ngp_alloc(size_t n) { return malloc(n ? n : 1); }
 // ------------------------------------------------- process and shutdown state
 
 static int finalizing, forked, free_threaded;
-static int attached;           // goroutines that are inside Python or on the way
+int32_t ngp_attached;           // goroutines that are inside Python or on the way
 static __thread int in_call;   // this thread is running a call from Python to Go
+// For threads with an event loop: odd while in_call, and changed by each
+// outermost call. Never freed, because loops refer to it from other threads.
+static __thread uint64_t *call_seq;
+
+static void call_begin(void) { if (!in_call++ && call_seq) __atomic_add_fetch(call_seq, 1, __ATOMIC_RELAXED); }
+static void call_end(void) { if (!--in_call && call_seq) __atomic_add_fetch(call_seq, 1, __ATOMIC_RELAXED); }
 
 static int unusable(void) {
   return __atomic_load_n(&finalizing, __ATOMIC_SEQ_CST) || __atomic_load_n(&forked, __ATOMIC_RELAXED);
@@ -154,19 +160,25 @@ static int unusable(void) {
 static void after_fork_child(void) { forked = 1; }
 #endif
 
-// Attaches a goroutine to Python. Fails during shutdown and after fork.
+int32_t ngp_gil_waiting;  // see toPython in ngp_rt.go
+int32_t ngp_gil_held;     // //py:hold-gil calls in progress
+
+// Attaches a goroutine to Python. Fails during shutdown and after fork. Go must
+// have called toPython.
 static int enter(int *gil) {
-  __atomic_add_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  __atomic_add_fetch(&ngp_attached, 1, __ATOMIC_SEQ_CST);
   if (!unusable()) {
     *gil = py.PyGILState_Ensure();
+    __atomic_sub_fetch(&ngp_gil_waiting, 1, __ATOMIC_RELAXED);
     return 1;
   }
-  __atomic_sub_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  __atomic_sub_fetch(&ngp_gil_waiting, 1, __ATOMIC_RELAXED);
+  __atomic_sub_fetch(&ngp_attached, 1, __ATOMIC_SEQ_CST);
   return 0;
 }
 static void leave(int gil) {
   py.PyGILState_Release(gil);
-  __atomic_sub_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  __atomic_sub_fetch(&ngp_attached, 1, __ATOMIC_SEQ_CST);
 }
 
 // References dropped by Go while it does not hold the GIL. Pushed onto a
@@ -185,9 +197,9 @@ static void defer_release(void *p, int is_view) {
   do n->next = head;
   while (!__atomic_compare_exchange_n(&pending_head, &head, n, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
   if (head) return;  // already requested. n may be gone by now
-  __atomic_add_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  __atomic_add_fetch(&ngp_attached, 1, __ATOMIC_SEQ_CST);
   if (!unusable()) py.Py_AddPendingCall(drain_soon, NULL);  // needs no GIL; may fail if the queue is full
-  __atomic_sub_fetch(&attached, 1, __ATOMIC_SEQ_CST);
+  __atomic_sub_fetch(&ngp_attached, 1, __ATOMIC_SEQ_CST);
 }
 void ngp_defer_decref(void *obj) { if (obj) defer_release(obj, 0); }
 
@@ -217,7 +229,7 @@ typedef struct { uint64_t handle; const ngp_type *elem; } iter_data;
 
 static PyObject *obj_type, *func_type, *iter_type;
 static PyObject *classes[NGP_NCLASSES + 1], *enums[NGP_NENUMS + 1], *enum_maps[NGP_NENUMS + 1];
-static PyObject *excs[NGP_NEXCS + 1], *go_errors, *go_error, *go_panic, *method_type, *not_implemented;
+static PyObject *excs[NGP_NEXCS + 1], *go_errors, *async_launch, *async_iter, *async_current, *go_error, *go_panic, *method_type, *not_implemented;
 static PyObject *dt_datetime, *dt_timedelta, *dt_timezone, *dt_utc, *dt_epoch;
 static PyObject *mod_names[NGP_NMODS];
 static ptrdiff_t obj_offset = -1;  // same for every subclass of obj_type
@@ -637,7 +649,19 @@ static int enc_any(encoder *e, PyObject *o) {
 static int enc_ref(encoder *e, PyObject *o) {
   if (keep(e, o, 2)) return -1;
   py.Py_IncRef(o);  // now owned by Go
-  return put(e, (uint64_t)(uintptr_t)o);
+  if (put(e, (uint64_t)(uintptr_t)o)) return -1;
+  // Remember the event loop that runs here, in case o turns out to be async.
+  static int loops;
+  if (!loops) {
+    PyObject *mods = py.PyImport_GetModuleDict();
+    if (!py.PyDict_GetItemString(mods, "asyncio") && !py.PyDict_GetItemString(mods, "trio")) return put(e, 0);
+    loops = 1;
+  }
+  PyObject *loop = call0(async_current);
+  if (!loop) return -1;
+  if (loop == Py_None) { py.Py_DecRef(loop); return put(e, 0); }
+  if (keep(e, loop, 2)) { py.Py_DecRef(loop); return -1; }
+  return put(e, (uint64_t)(uintptr_t)loop);
 }
 
 static int enc(encoder *e, const ngp_type *t, PyObject *o) {
@@ -949,15 +973,17 @@ static PyObject *invoke(int32_t thunk, encoder *e, int hold_gil, const ngp_type 
            "Use the 'spawn' or 'forkserver' multiprocessing start method", NGP_NAME);
     return NULL;
   }
-  in_call++;
+  call_begin();
   if (hold_gil) {
+    __atomic_add_fetch(&ngp_gil_held, 1, __ATOMIC_SEQ_CST);
     ngp_dispatch(thunk, &f);
+    __atomic_sub_fetch(&ngp_gil_held, 1, __ATOMIC_SEQ_CST);
   } else {
     void *ts = py.PyEval_SaveThread();
     ngp_dispatch(thunk, &f);
     py.PyEval_RestoreThread(ts);
   }
-  in_call--;
+  call_end();
   enc_free(e, 1);
   if (f.status != NGP_OK) {
     raise_reply(&f);
@@ -985,6 +1011,64 @@ static PyObject *invoke(int32_t thunk, encoder *e, int hold_gil, const ngp_type 
   return r;
 }
 
+// ------------------------------------------------------- calls that are awaited
+
+// See doc/async.md. `done(value, exception)` is called when Go has finished.
+typedef struct {
+  ngp_frame f;
+  uint64_t out[32];
+  encoder e;               // the arguments, which stay valid until the end
+  PyObject *done, *owner;  // owner keeps the call's direct arguments alive
+  const ngp_type *ret;
+} async_op;
+static __thread PyObject *async_done, *async_owner;  // borrowed; set for the next call only
+
+static PyObject *start_async(int32_t thunk, encoder *e, const ngp_type *ret, PyObject *done, PyObject *owner) {
+  async_op *op = forked ? NULL : malloc(sizeof *op);
+  if (!op) {
+    enc_free(e, 0);
+    raisef(PyExc_RuntimeError, "%s cannot start a goroutine", NGP_NAME);
+    return NULL;
+  }
+  op->e = *e;
+  if (e->p == e->sbuf) op->e.p = op->e.sbuf;
+  if (e->k == e->sk) op->e.k = op->e.sk;
+  op->f = (ngp_frame){.in = op->e.p, .out = (uint8_t *)op->out, .out_cap = sizeof op->out};
+  op->ret = ret;
+  py.Py_IncRef(op->done = done);
+  py.Py_IncRef(op->owner = owner);
+  return py.PyLong_FromUnsignedLongLong(ngp_start(op, thunk, &op->f));
+}
+
+// Called by the goroutine at its end.
+void ngp_finish(void *p) {
+  async_op *op = p;
+  int gil;
+  if (!enter(&gil)) return;  // the process is ending
+  PyObject *a[2] = {NULL, NULL};
+  enc_free(&op->e, 1);
+  if (op->f.status == NGP_STOP) {
+    a[1] = call0(PyExc_StopAsyncIteration);
+  } else if (op->f.status != NGP_OK) {
+    raise_reply(&op->f);
+  } else if (op->ret) {
+    const uint8_t *out = op->f.out;
+    a[0] = dec(op->ret, &out);
+  } else {
+    py.Py_IncRef(a[0] = Py_None);
+  }
+  if (!a[0] && !a[1]) a[1] = py.PyErr_GetRaisedException();
+  for (int i = 0; i < 2; i++) if (!a[i]) py.Py_IncRef(a[i] = Py_None);
+  if (op->f.out != (uint8_t *)op->out) free(op->f.out);
+  if (op->f.hold) ngp_unhold(op->f.hold);
+  PyObject *r = py.PyObject_Vectorcall(op->done, a, 2, NULL);
+  if (!r) py.PyErr_Clear();
+  xdecref(r);
+  py.Py_DecRef(a[0]); py.Py_DecRef(a[1]); py.Py_DecRef(op->done); py.Py_DecRef(op->owner);
+  free(op);
+  leave(gil);
+}
+
 // Prefixes a conversion error with the function and argument it belongs to.
 static void name_argument(const ngp_func *fn, const char *arg) {
   PyObject *exc = py.PyErr_GetRaisedException();
@@ -1008,6 +1092,21 @@ static void name_argument(const ngp_func *fn, const char *arg) {
 #define MAX_PARAMS 64
 #define NARGS(n) ((Py_ssize_t)((n) & ~((size_t)1 << (8 * sizeof(size_t) - 1))))
 
+// Returns a coroutine that makes the call when it is awaited.
+static PyObject *launch(PyObject *callable, PyObject *const *args, Py_ssize_t npos, PyObject *kwnames) {
+  PyObject *t = py.PyTuple_New(npos), *kw = py.PyDict_New(), *r = NULL;
+  int ok = t && kw;
+  for (Py_ssize_t i = 0; ok && i < npos; i++) { py.Py_IncRef(args[i]); py.PyTuple_SetItem(t, i, args[i]); }
+  for (Py_ssize_t i = 0; ok && kwnames && i < py.PyTuple_Size(kwnames); i++)
+    ok = !py.PyDict_SetItem(kw, py.PyTuple_GetItem(kwnames, i), args[npos + i]);
+  if (ok) {
+    PyObject *a[3] = {callable, t, kw};
+    r = py.PyObject_Vectorcall(async_launch, a, 3, NULL);
+  }
+  xdecref(t); xdecref(kw);
+  return r;
+}
+
 static PyObject *func_vectorcall(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
   func_data *fd = func_of(callable);
   ngp_func *fn = fd->fn;
@@ -1017,6 +1116,9 @@ static PyObject *func_vectorcall(PyObject *callable, PyObject *const *args, size
   int np = fn->nparams, var = fn->flags & F_VARARGS ? np - 1 : -1;
   int fixed = var >= 0 ? var : np;
   encoder e;
+  PyObject *done = async_done, *owner = async_owner;
+  async_done = async_owner = NULL;
+  if (fn->flags & F_ASYNC && !done) return launch(callable, args, npos, kwnames);
   drain_pending();
 
   if (fn->flags & F_METHOD) {
@@ -1093,7 +1195,14 @@ static PyObject *func_vectorcall(PyObject *callable, PyObject *const *args, size
       goto fail;
     }
   }
-  return invoke(fn->thunk, &e, fn->flags & F_HOLD_GIL, fn->ret, fn->flags & F_CTOR ? self : NULL, fn->cls);
+  if (fn->flags & F_ASYNC) return start_async(fn->thunk, &e, fn->ret, done, owner);
+  PyObject *r = invoke(fn->thunk, &e, fn->flags & F_HOLD_GIL, fn->ret, fn->flags & F_CTOR ? self : NULL, fn->cls);
+  if (r && r != Py_None && fn->flags & F_ASYNC_ITER) {
+    PyObject *it = r;
+    r = call1(async_iter, it);
+    py.Py_DecRef(it);
+  }
+  return r;
 fail:
   enc_free(&e, 0);
   return NULL;
@@ -1140,7 +1249,20 @@ static PyObject *func_attr(PyObject *self, void *which) {
   py.Py_IncRef(Py_None);
   return Py_None;
 }
+// Makes inspect.iscoroutinefunction() recognize //py:async functions.
+static PyObject *func_marker(PyObject *self, void *arg) {
+  (void)arg;
+  if (func_of(self)->fn->flags & F_ASYNC) {
+    PyObject *m = import_attr("inspect", "_is_coroutine_marker");
+    if (m) return m;
+    py.PyErr_Clear();
+    return import_attr("inspect", "_is_coroutine_mark");  // its name in some versions
+  }
+  raisef(PyExc_AttributeError, "_is_coroutine_marker");
+  return NULL;
+}
 static PyGetSetDef func_getset[] = {
+  {"_is_coroutine_marker", func_marker, NULL, NULL, NULL},
   {"__name__", func_attr, NULL, NULL, (void *)0},
   {"__qualname__", func_attr, NULL, NULL, (void *)1},
   {"__doc__", func_attr, NULL, NULL, (void *)2},
@@ -1253,7 +1375,131 @@ static void ret_error(ngp_ret *r) {
     if (py.PyErr_GivenExceptionMatches(r->exc, std[i])) r->builtin = NGP_NOTEXIST + i;
 }
 
-void ngp_callback(void *target, int32_t id, const uint8_t *in, ngp_ret *r) {
+// Encodes the result of a callback. Returns -1 with an exception set.
+static int ret_encode(ngp_ret *r, const ngp_type *t, PyObject *res) {
+  encoder e;
+  if (!t) return 0;
+  enc_init(&e, 1);  // depth 1: hold everything until Go has read it
+  if (enc(&e, t, res)) { enc_free(&e, 0); return -1; }
+  ret_value(r, &e);
+  return 0;
+}
+
+// The type of what (*py.Object).Await returns; its callback number is -1.
+static const ngp_type any_object = {.kind = K_OBJECT};
+
+static int awaitable(PyObject *o) { return !!py.PyType_GetSlot(type_of(o), 77 /* Py_am_await */); }
+
+// Runs an awaitable on the event loop. Go waits for ngp_deliver without the GIL.
+static int submit(ngp_ret *r, PyObject *loop, int32_t cb, PyObject *o) {
+  static uint64_t last;
+  const char *err = !loop ? "a Python callback returned an awaitable, but no event loop was running when Go got the callback; "
+                            "pass it to Go from inside an async function" : NULL;
+  if (loop && in_call && call_seq) {
+    PyObject *t = py.PyObject_GetAttrString(loop, "thread");
+    if (!t) return -1;
+    if (py.PyLong_AsUnsignedLongLong(t) == (uint64_t)(uintptr_t)call_seq)
+      err = "an async callback cannot run, because its event loop is waiting for this very call to Go; "
+            "mark the Go function //py:async, or call it with asyncio.to_thread";
+    py.Py_DecRef(t);
+  }
+  if (err) {
+    PyObject *c = py.PyObject_GetAttrString(o, "close");  // no "never awaited" warning
+    xdecref(c ? call0(c) : NULL);
+    xdecref(c);
+    py.PyErr_Clear();
+    return raisef(PyExc_RuntimeError, "%s", err);
+  }
+  uint64_t id = __atomic_add_fetch(&last, 1, __ATOMIC_RELAXED);
+  PyObject *m = py.PyObject_GetAttrString(loop, "submit");
+  PyObject *a[3] = {py.PyLong_FromUnsignedLongLong(id), py.PyLong_FromLongLong(cb), o};
+  PyObject *res = m && a[0] && a[1] ? py.PyObject_Vectorcall(m, a, 3, NULL) : NULL;
+  xdecref(m); xdecref(a[0]); xdecref(a[1]);
+  if (!res) return -1;
+  py.Py_DecRef(res);
+  r->failed = 3;
+  r->wait = id;
+  return 0;
+}
+
+// _finish(id, callback, value, exception, cancelled), called on the event loop.
+static PyObject *async_finish(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+  (void)self;
+  if (nargs != 5) { raisef(PyExc_TypeError, "_finish"); return NULL; }
+  ngp_ret r = {.errcls = -1};
+  int ov, cb = (int)py.PyLong_AsLongLongAndOverflow(args[1], &ov);
+  if (args[3] != Py_None) {
+    py.Py_IncRef(args[3]);
+    py.PyErr_SetRaisedException(args[3]);
+    ret_error(&r);
+    if (args[4] == Py_True) r.builtin = NGP_CANCELED;
+  } else if (ret_encode(&r, cb < 0 ? &any_object : ngp_cbs[cb].ret, args[2])) {
+    ret_error(&r);
+  }
+  ngp_deliver(py.PyLong_AsUnsignedLongLong(args[0]), &r);
+  py.Py_IncRef(Py_None);
+  return Py_None;
+}
+
+// Calls loop.method(id) for a waiting goroutine. -2: Python is shutting down.
+int64_t ngp_loop_call(void *loop, const char *method, uint64_t id) {
+  int gil, ov;
+  int64_t rc = 0;
+  if (!enter(&gil)) return -2;
+  PyObject *m = py.PyObject_GetAttrString(loop, method), *a = py.PyLong_FromUnsignedLongLong(id);
+  PyObject *r = m && a ? call1(m, a) : NULL;
+  if (r && r != Py_None) rc = py.PyLong_AsLongLongAndOverflow(r, &ov);
+  py.PyErr_Clear();
+  xdecref(m); xdecref(a); xdecref(r);
+  leave(gil);
+  return rc;
+}
+
+// _start(function or iterator, done, args, kwargs) -> number for _cancel
+static PyObject *async_start(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+  (void)self;
+  if (nargs != 4) { raisef(PyExc_TypeError, "_start"); return NULL; }
+  if (type_of(args[0]) == iter_type) {
+    encoder e;
+    iter_data *d = iter_of(args[0]);
+    if (!d->handle) return gone("iterator");
+    enc_init(&e, 0);
+    put(&e, d->handle);
+    return start_async(-1, &e, d->elem, args[1], args[0]);
+  }
+  PyObject *owner = py.PyTuple_New(2);
+  if (!owner) return NULL;
+  for (int i = 0; i < 2; i++) { py.Py_IncRef(args[2 + i]); py.PyTuple_SetItem(owner, i, args[2 + i]); }
+  async_done = args[1];
+  async_owner = owner;
+  PyObject *r = py.PyVectorcall_Call(args[0], args[2], args[3]);
+  async_done = async_owner = NULL;
+  py.Py_DecRef(owner);
+  return r;
+}
+static PyObject *async_cancel(PyObject *self, PyObject *id) {
+  (void)self;
+  ngp_cancel(py.PyLong_AsUnsignedLongLong(id));
+  py.Py_IncRef(Py_None);
+  return Py_None;
+}
+// _thread() identifies the calling thread for _blocked().
+static PyObject *async_thread(PyObject *self, PyObject *arg) {
+  (void)self; (void)arg;
+  if (!call_seq) {
+    if (!(call_seq = malloc(sizeof *call_seq))) return py.PyErr_NoMemory();
+    *call_seq = in_call > 0;
+  }
+  return py.PyLong_FromUnsignedLongLong((uint64_t)(uintptr_t)call_seq);
+}
+// _blocked(thread): an odd number that identifies the call to Go it is in, or 0
+static PyObject *async_blocked(PyObject *self, PyObject *thread) {
+  (void)self;
+  uint64_t s = __atomic_load_n((uint64_t *)(uintptr_t)py.PyLong_AsUnsignedLongLong(thread), __ATOMIC_RELAXED);
+  return py.PyLong_FromUnsignedLongLong(s & 1 ? s : 0);
+}
+
+void ngp_callback(void *target, void *loop, int32_t id, const uint8_t *in, ngp_ret *r) {
   const ngp_cb *cb = &ngp_cbs[id];
   PyObject *args[MAX_PARAMS + 1], *fn = target, *res = NULL;
   int n = 0;
@@ -1266,16 +1512,9 @@ void ngp_callback(void *target, int32_t id, const uint8_t *in, ngp_ret *r) {
     if (fn && cb->method) py.Py_DecRef(fn);
   }
   for (int i = 0; i < n; i++) py.Py_DecRef(args[i + 1]);
-  if (res && cb->ret) {
-    encoder e;
-    enc_init(&e, 1);  // depth 1: hold everything until Go has read it
-    if (enc(&e, cb->ret, res)) {
-      enc_free(&e, 0);
-      py.Py_DecRef(res);
-      res = NULL;
-    } else {
-      ret_value(r, &e);
-    }
+  if (res && (awaitable(res) ? submit(r, loop, id, res) : ret_encode(r, cb->ret, res))) {
+    py.Py_DecRef(res);
+    res = NULL;
   }
   if (res) py.Py_DecRef(res);
   else ret_error(r);
@@ -1284,8 +1523,8 @@ void ngp_callback(void *target, int32_t id, const uint8_t *in, ngp_ret *r) {
 
 // Operations of *py.Object; keep in sync with py/bridge.go. The arguments are
 // a count followed by that many dynamically typed values.
-void ngp_object(void *target, int32_t op, const char *name, const uint8_t *in, ngp_ret *r) {
-  enum { CALL, GETATTR, SETATTR, VALUE, STR, IMPORT };
+void ngp_object(void *target, void *loop, int32_t op, const char *name, const uint8_t *in, ngp_ret *r) {
+  enum { CALL, GETATTR, SETATTR, VALUE, STR, IMPORT, AWAIT };
   int64_t n = 0, nargs = (int64_t)get(&in);
   int gil, rc = -1;
   if (!ret_begin(r, &gil)) return;
@@ -1311,12 +1550,17 @@ void ngp_object(void *target, int32_t op, const char *name, const uint8_t *in, n
       break;
     }
     case IMPORT: res = py.PyImport_ImportModule(name); break;
+    case AWAIT:
+      if (awaitable(target)) rc = submit(r, loop, -1, target);
+      else raisef(PyExc_TypeError, "the object cannot be awaited");
   }
   if (res) {  // the reference goes to Go
     rc = put(&e, res == Py_None ? 0 : (uint64_t)(uintptr_t)res);
     if (res == Py_None) py.Py_DecRef(res);
+    else rc |= put(&e, 0);  // Go adds the event loop
   }
   if (rc) { ret_error(r); enc_free(&e, 0); }
+  else if (op == AWAIT) enc_free(&e, 0);
   else ret_value(r, &e);
   for (int64_t i = 0; i < n; i++) py.Py_DecRef(args[i + 1]);
   free(args);
@@ -1545,7 +1789,7 @@ static PyObject *at_shutdown(PyObject *self, PyObject *arg) {
   // Python kills or freezes threads that want the GIL once it shuts down, so
   // let goroutines that are inside Python get out first.
   void *ts = py.PyEval_SaveThread();
-  for (int i = 0; i < 2000 && __atomic_load_n(&attached, __ATOMIC_SEQ_CST); i++) {
+  for (int i = 0; i < 2000 && __atomic_load_n(&ngp_attached, __ATOMIC_SEQ_CST); i++) {
 #ifdef _WIN32
     Sleep(1);
 #else
@@ -1563,6 +1807,11 @@ static PyObject *live_handles(PyObject *self, PyObject *arg) {
 static PyMethodDef mod_methods[] = {
   {"_nanogopy_live", live_handles, 4 /* METH_NOARGS */, "Number of Go objects currently held by Python."},
   {"_nanogopy_exit", at_shutdown, 4, NULL},
+  {"_nanogopy_start", (PyCFunction)(void *)async_start, 0x80, NULL},
+  {"_nanogopy_finish", (PyCFunction)(void *)async_finish, 0x80, NULL},
+  {"_nanogopy_cancel", async_cancel, 8 /* METH_O */, NULL},
+  {"_nanogopy_blocked", async_blocked, 8, NULL},
+  {"_nanogopy_thread", async_thread, 4, NULL},
   {"_nanogopy_gc", (PyCFunction)(void *)gc_hook, 0x80 /* METH_FASTCALL */, NULL},
   {0},
 };
@@ -1648,21 +1897,37 @@ static int init_types(PyObject *literal) {
   return 0;
 }
 
-#include "ngp_errors.h"  // made from ngp_errors.py
+#include "ngp_py.h"  // made from ngp_errors.py and ngp_async.py
 
-static int init_go_errors(void) {
+// Runs the parts of the runtime that are written in Python.
+static int init_python(PyObject *module) {
   PyObject *known[] = {go_error, PyExc_FileNotFoundError, PyExc_FileExistsError, PyExc_PermissionError, PyExc_TimeoutError};
-  PyObject *exec = import_attr("builtins", "exec"), *a[] = {py.PyUnicode_FromString(go_errors_src), py.PyDict_New()};
-  PyObject *t = py.PyTuple_New(5);
-  CHECK(exec && a[0] && a[1] && t);
+  PyObject *exec = import_attr("builtins", "exec"), *globals = py.PyDict_New(), *t = py.PyTuple_New(5);
+  CHECK(exec && globals && t);
   for (int i = 0; i < 5; i++) { py.Py_IncRef(known[i]); py.PyTuple_SetItem(t, i, known[i]); }
-  CHECK(!py.PyDict_SetItemString(a[1], "KNOWN", t) && !py.PyDict_SetItemString(a[1], "GoError", go_error) &&
-        !py.PyDict_SetItemString(a[1], "__name__", mod_names[0]));
-  PyObject *r = py.PyObject_Vectorcall(exec, a, 2, NULL);
-  CHECK(r);
-  CHECK(go_errors = py.PyDict_GetItemString(a[1], "go_errors"));
-  py.Py_IncRef(go_errors);
-  py.Py_DecRef(r); py.Py_DecRef(t); py.Py_DecRef(exec); py.Py_DecRef(a[0]); py.Py_DecRef(a[1]);
+  CHECK(!py.PyDict_SetItemString(globals, "KNOWN", t) && !py.PyDict_SetItemString(globals, "GoError", go_error) &&
+        !py.PyDict_SetItemString(globals, "__name__", mod_names[0]));
+  static const char *const helpers[] = {"start", "finish", "cancel", "blocked", "thread"};
+  for (int i = 0; i < 5; i++) {
+    char name[40];
+    snprintf(name, sizeof name, "_nanogopy_%s", helpers[i]);
+    PyObject *f = py.PyObject_GetAttrString(module, name);
+    CHECK(f && !py.PyDict_SetItemString(globals, name + 9, f));
+    py.Py_DecRef(f);
+  }
+  const char *const src[] = {ngp_errors_src, ngp_async_src};
+  for (int i = 0; i < 2; i++) {
+    PyObject *a[] = {py.PyUnicode_FromString(src[i]), globals}, *r = a[0] ? py.PyObject_Vectorcall(exec, a, 2, NULL) : NULL;
+    CHECK(r);
+    py.Py_DecRef(r); py.Py_DecRef(a[0]);
+  }
+  struct { const char *name; PyObject **to; } want[] = {
+    {"go_errors", &go_errors}, {"launch", &async_launch}, {"GoAsyncIterator", &async_iter}, {"current", &async_current}};
+  for (int i = 0; i < 4; i++) {
+    CHECK(*want[i].to = py.PyDict_GetItemString(globals, want[i].name));
+    py.Py_IncRef(*want[i].to);
+  }
+  py.Py_DecRef(t); py.Py_DecRef(exec); py.Py_DecRef(globals);
   return 0;
 }
 
@@ -1677,7 +1942,7 @@ static int init_errors(void) {
     snprintf(name, sizeof name, "%s.%s", str_of(mod_names[ngp_excs[i].mod]), ngp_excs[i].name);
     CHECK(excs[i] = py.PyErr_NewExceptionWithDoc(name, ngp_excs[i].doc, go_error, NULL));
   }
-  return init_go_errors();
+  return 0;
 }
 
 static int init_enums(PyObject *literal) {
@@ -1728,7 +1993,7 @@ static int init_runtime(PyObject *module) {
   CHECK(!init_errors() && !init_types(literal) && !init_enums(literal));
   py.Py_DecRef(literal);
 
-  CHECK(!py.PyModule_AddFunctions(module, mod_methods));
+  CHECK(!py.PyModule_AddFunctions(module, mod_methods) && !init_python(module));
   PyObject *reg = import_attr("atexit", "register"), *fn = py.PyObject_GetAttrString(module, "_nanogopy_exit");
   PyObject *r = reg && fn ? call1(reg, fn) : NULL;
   xdecref(reg); xdecref(fn);
