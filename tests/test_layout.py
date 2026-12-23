@@ -1,5 +1,6 @@
 """Where packages end up. The argument says which module was built; see TestLayout."""
 
+import faulthandler
 import importlib
 import sys
 import unittest
@@ -50,4 +51,5 @@ class NoRoot(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    faulthandler.dump_traceback_later(300, exit=True)
     unittest.main(argv=[sys.argv[0], {"root": "Root", "none": "NoRoot"}[sys.argv[1]], "-v"])

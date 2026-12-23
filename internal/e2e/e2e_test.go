@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/blacklap007/nanogopy/internal/bind"
 	"github.com/blacklap007/nanogopy/internal/build"
@@ -237,6 +238,9 @@ func run(t *testing.T, module string, pkgs []string, script string, args ...stri
 			// Run from the wheel directory; Windows builds of Python may ignore PYTHONPATH.
 			c := exec.Command(cmd[0], slices.Concat(cmd[1:], []string{filepath.Base(script)}, args)...)
 			c.Dir = dir
+			// The scripts give up by themselves, but a process they started may go on
+			// and keep the output open.
+			c.WaitDelay = 10 * time.Second
 			c.Env = append(os.Environ(), "PYTHONPATH="+dir+string(os.PathListSeparator)+os.Getenv("PYTHONPATH"), "PYTHONDONTWRITEBYTECODE=1")
 			out, err := c.CombinedOutput()
 			t.Logf("%s", out)

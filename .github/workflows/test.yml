@@ -84,4 +84,4 @@ jobs:
           NANOGOPY_ZIG: ${{ steps.python.outputs.python-path }} -m ziglang
           NANOGOPY_PYTHONS: ${{ matrix.target }}${{ endsWith(matrix.python, 't') && '+t' || '' }} = ${{ steps.python.outputs.python-path }}
           NANOGOPY_TORTURE: 5
-        run: go test -count=1 -timeout 40m -v ./internal/e2e
+        run: go test -count=1 -timeout 50m -v ./internal/e2e

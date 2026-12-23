@@ -3,6 +3,7 @@ import array
 import asyncio
 import copy
 import datetime as dt
+import faulthandler
 import gc
 import inspect
 import json
@@ -1123,5 +1124,6 @@ class Cycles(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    print(sys.version)
+    print(sys.version, flush=True)
+    faulthandler.dump_traceback_later(300, exit=True)
     unittest.main()
