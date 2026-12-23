@@ -77,11 +77,15 @@ func TestReproducible(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	if zigged, err := build.ParseTargets("darwin/arm64,windows/amd64"); err == nil && os.Getenv("NANOGOPY_ZIG") != "" {
-		targets = append(targets, zigged...)
+	if zigged, err := build.ParseTargets("darwin/arm64,windows/amd64,windows/arm64"); err == nil && os.Getenv("NANOGOPY_ZIG") != "" {
+		for _, z := range zigged {
+			if z != targets[0] {
+				targets = append(targets, z)
+			}
+		}
 	}
 	const copies = 4
-	sums := make([][]string, len(targets))
+	sums, wheels := make([][]string, len(targets)), make([][][]byte, len(targets))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for i := range copies {
@@ -135,6 +139,7 @@ func TestReproducible(t *testing.T) {
 					mu.Lock()
 					defer mu.Unlock()
 					sums[j] = append(sums[j], fmt.Sprintf("%x", sha256.Sum256(b)))
+					wheels[j] = append(wheels[j], b)
 				}()
 			}
 		}
@@ -146,6 +151,12 @@ func TestReproducible(t *testing.T) {
 	for j, target := range targets {
 		if s := slices.Compact(slices.Clone(sums[j])); len(s) != 1 {
 			t.Errorf("%s: different wheels: %v", target, sums[j])
+			for _, w := range wheels[j][1:] {
+				if d := wheelDiff(wheels[j][0], w); d != "" {
+					t.Logf("%s: %s", target, d)
+					break
+				}
+			}
 		}
 	}
 }
