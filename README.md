@@ -1,5 +1,7 @@
 # nanogopy
 
+[![Tests](https://github.com/blacklap007/nanogopy/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/blacklap007/nanogopy/actions/workflows/test.yml?query=branch%3Amain)
+
 nanogopy turns a Go package into a Python extension module.
 
 - **One binary per platform** for CPython 3.12 and later, using the stable ABI. Free-threaded Python 3.15+ is an option.
