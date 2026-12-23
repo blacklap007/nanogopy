@@ -14,7 +14,12 @@ class Asyncio:
         self.loop, self.thread, self.tasks = loop, _thread(), {}
 
     async def wait(self, start, stop):
-        """Suspends the task until the function given to start() is called."""
+        """Suspends the task until the function given to start() is called.
+
+        If start() returns True, that has happened already. The result must then
+        be returned at once: suspending would let a time limit cancel the task
+        again and again, so that it never gets a value that is ready.
+        """
         loop, box = self.loop, []
         fut = loop.create_future()
 
@@ -29,7 +34,8 @@ class Asyncio:
             except RuntimeError:
                 pass  # the loop was closed, so nobody waits
 
-        start(done)
+        if start(done):
+            return result(box)
         try:
             await fut
         except BaseException:
@@ -115,7 +121,10 @@ class Trio:
             waiting = False
             return lowlevel.Abort.SUCCEEDED
 
-        start(done)
+        if start(done):
+            waiting = False
+            await lowlevel.cancel_shielded_checkpoint()
+            return result(box)
         try:
             await lowlevel.wait_task_rescheduled(abort)
         except BaseException:
@@ -268,12 +277,12 @@ class Steps:
             else:
                 self.ready = (value, exc)  # kept for the next step
 
-    def start(self, done):
+    def start(self, done):  # returns True if there is a value already
         with self.lock:
             if self.ready is not None:
                 ready, self.ready = self.ready, None
                 done(*ready)
-                return
+                return True
             self.done = done
             if not self.op:
                 # Cannot call deliver before the lock is free.

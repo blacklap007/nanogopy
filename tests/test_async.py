@@ -44,6 +44,22 @@ class OnAsyncio:
     async def together(self, *fs):
         return await asyncio.gather(*(f() for f in fs))
 
+    def test_ready_value_beats_the_time_limit(self):
+        """Python 3.12 on Windows ends each time limit below 16 ms at once."""
+        async def main():
+            it, got = aio.ticks(MS), []
+            end = time.monotonic() + 20
+            while len(got) < 5:
+                self.assertLess(time.monotonic(), end, "timed out")
+                x = await self.limited(0, it.__anext__)
+                if x is not None:
+                    got.append(x)
+                await asyncio.sleep(0.001)
+            self.assertEqual(got, list(range(5)))
+            await it.aclose()
+
+        self.go(main)
+
     async def limited(self, seconds, f):
         """Returns f's result, or None after the time limit."""
         try:
@@ -180,13 +196,16 @@ class Common:
         """Go may still copy an argument when the cancelled task is gone."""
         async def main():
             async def call(i):
-                await aio.echo(chr(97 + i) * (64 << 20), 100 * MS)
+                await aio.echo(chr(97 + i) * (64 << 20), 3600_000 * MS)
 
             for i in range(5):
                 self.assertIsNone(await self.limited(0, lambda: call(i)))
 
+        n = aio.stopped()
         self.go(main)
-        time.sleep(0.2)  # a crash would come now
+        # A crash would come now. Trio checks the time limit before the call to Go.
+        calls = 0 if isinstance(self, OnTrio) else 5
+        self.eventually(lambda: aio.stopped() == n + calls)
 
     def test_many_waiting(self):
         """Callbacks that wait for long must not cost anything."""

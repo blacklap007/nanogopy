@@ -118,6 +118,24 @@ func zig() []string {
 	return nil
 }
 
+// madeBy reports whether the C compiler cc makes code for t's processor. On
+// Windows on ARM, for example, gcc is often one for x86.
+func (t Target) madeBy(cc string) bool {
+	if t.OS == "darwin" {
+		return true // Go selects the processor with -arch
+	}
+	out, err := exec.Command(cc, "-dumpmachine").Output()
+	return err != nil || !otherArch(t.Arch, string(out))
+}
+
+// otherArch reports whether a compiler's target, such as x86_64-w64-mingw32,
+// has a processor that is known not to be arch.
+func otherArch(arch, triple string) bool {
+	cpu, _, _ := strings.Cut(strings.TrimSpace(triple), "-")
+	is, ok := map[string]string{"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64", "i686": "386"}[cpu]
+	return ok && is != arch
+}
+
 // Compiler returns the C compiler command for t, in the form $CC expects.
 // With portable set, the host's own compiler is only a last resort, because
 // it would tie the result to the host's C library version.
@@ -136,7 +154,7 @@ func (t Target) Compiler(portable bool, stubDir, sdk string) (cc string, usesZig
 			return v
 		}
 		for _, c := range []string{"cc", "gcc", "clang"} {
-			if _, err := exec.LookPath(c); err == nil {
+			if _, err := exec.LookPath(c); err == nil && t.madeBy(c) {
 				return c
 			}
 		}

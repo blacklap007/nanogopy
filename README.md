@@ -16,8 +16,8 @@ It is an alternative to [gopy](https://github.com/go-python/gopy), inspired by
 
 ## Quick start
 
-You need Go 1.26 or later to build the tool, and Go 1.24 or later to build modules. Local builds use your C compiler.
-Wheels and other platforms use zig: `pip install ziglang`.
+You need Go 1.26 or later to build the tool, and Go 1.24 or later to build modules. Local builds use your C compiler,
+unless it is for another processor. Wheels and other platforms use zig: `pip install ziglang`.
 
 ```console
 $ go install github.com/blacklap007/nanogopy/cmd/nanogopy@latest

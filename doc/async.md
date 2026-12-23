@@ -55,6 +55,7 @@ async for tick in mod.ticks():
 ```
 
 A cancelled step does not lose a value: the request stays open, and the next step receives its result.
+If the value is there already, asyncio gets it without suspending, so that even a time limit that expires at once cannot hold it back forever.
 Dropping the iterator ends an `iter.Seq`, as for ordinary iterators. A context parameter lives as long as the
 iterator, so a goroutine that fills a channel should take one and end with it.
 

@@ -1,6 +1,63 @@
 package build
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestOtherArch(t *testing.T) {
+	for _, c := range []struct {
+		arch, triple string
+		other        bool
+	}{
+		{"arm64", "x86_64-w64-mingw32\r\n", true},
+		{"arm64", "i686-w64-mingw32\n", true},
+		{"arm64", "aarch64-w64-windows-gnu\n", false},
+		{"amd64", "x86_64-linux-gnu\n", false},
+		{"amd64", "aarch64-redhat-linux\n", true},
+		{"amd64", "", false}, // unknown: let it try
+		{"amd64", "something-else", false},
+	} {
+		if got := otherArch(c.arch, c.triple); got != c.other {
+			t.Errorf("otherArch(%q, %q) = %v", c.arch, c.triple, got)
+		}
+	}
+}
+
+// A compiler for another processor must not be used just because it is there.
+func TestForeignCompiler(t *testing.T) {
+	host, err := Host()
+	if err != nil || host.OS == "darwin" || runtime.GOOS == "windows" {
+		t.Skip("needs a shell script as compiler")
+	}
+	dir := t.TempDir()
+	put := func(cpu string) {
+		text := "#!/bin/sh\necho " + cpu + "-linux-gnu\n"
+		for _, name := range []string{"cc", "gcc", "clang"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("CC", "")
+	t.Setenv("NANOGOPY_ZIG", "myzig")
+	own, foreign := "x86_64", "aarch64"
+	if host.Arch == "arm64" {
+		own, foreign = foreign, own
+	}
+	put(own)
+	if cc, zig, err := host.Compiler(false, "", ""); err != nil || zig || cc != "cc" {
+		t.Errorf("own processor: %q %v %v", cc, zig, err)
+	}
+	put(foreign)
+	if cc, zig, err := host.Compiler(false, "", ""); err != nil || !zig || !strings.HasPrefix(cc, "myzig cc") {
+		t.Errorf("other processor: %q %v %v", cc, zig, err)
+	}
+}
 
 func TestParseTargets(t *testing.T) {
 	all, err := ParseTargets("all")
