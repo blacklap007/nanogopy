@@ -286,6 +286,7 @@ replacement for it, also not in 3.15. This is why the GIL build is the default. 
 | One binary runs on every Python version | Same test suite passes on 3.12, 3.13, 3.14, 3.15 and free-threaded 3.15, `linux/amd64` |
 | Windows works | Same suite passes on `windows/amd64`, Python 3.13 under Wine; the fork and signal tests do not apply there |
 | Linux on ARM64 works | Same suite passes on `linux/arm64`, Python 3.12, 3.14, 3.15 and free-threaded 3.15, on Ubuntu 24.04 in a QEMU virtual machine |
+| macOS on ARM64 works | Same suite passes on `darwin/arm64`, Python 3.14 on macOS 27, for modules built with the local C compiler and for wheels built with zig on the Mac; the stress tests pass too |
 | Free-threaded 3.14 is refused cleanly | `ImportError` with an explanation |
 | No leaks | Live Go objects return to the starting count after 200 rounds of mixed use |
 | Cross-compilation from one host | All 8 targets build without target Python, headers or SDK, including `net/http` on macOS |
@@ -297,7 +298,7 @@ replacement for it, also not in 3.15. This is why the GIL build is the default. 
 
 | Gap | Consequence |
 |---|---|
-| `windows/arm64` and macOS binaries have never been run; `windows/amd64` has not run on real Windows, nor `linux/arm64` on real hardware | They link and export the right entry points; treat those never run as unproven until tested |
+| `windows/arm64` and `darwin/amd64` binaries have never been run; `windows/amd64` has not run on real Windows, nor `linux/arm64` on real hardware | They link and export the right entry points; treat those never run as unproven until tested |
 | No comparison with gopy | The README gives absolute numbers only |
 
 ### Tests
