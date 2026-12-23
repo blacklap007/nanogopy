@@ -765,10 +765,24 @@ class Feed(unittest.TestCase):
         f.subscribe(lambda sym, price: got.append((sym, price)))
         f.start(dt.timedelta(milliseconds=1))
         self.assertTrue(wait_for(lambda: len(got) > 5))
-        f.subscribe(lambda sym, price: 1 / 0)
-        self.assertTrue(wait_for(lambda: len(got) > 15))
-        with self.assertRaises(ZeroDivisionError):
-            f.check()
+        calls = []
+
+        def bad(sym, price):
+            calls.append(price)
+            1 / 0
+
+        def failed():
+            try:
+                f.check()
+            except ZeroDivisionError:
+                return True
+
+        f.subscribe(bad)
+        self.assertTrue(wait_for(failed))
+        n = len(got)
+        self.assertTrue(wait_for(lambda: len(got) > n + 5))  # the other one still gets prices
+        self.assertEqual(len(calls), 1)
+        f.check()
         f.stop()
         self.assertEqual(got[:2], [("GO", 100.0), ("GO", 101.0)])
 
