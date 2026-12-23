@@ -1,6 +1,7 @@
 # nanogopy
 
 [![Tests](https://github.com/blacklap007/nanogopy/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/blacklap007/nanogopy/actions/workflows/test.yml?query=branch%3Amain)
+[![Go Reference](https://pkg.go.dev/badge/github.com/blacklap007/nanogopy/py.svg)](https://pkg.go.dev/github.com/blacklap007/nanogopy/py)
 
 nanogopy turns a Go package into a Python extension module.
 
