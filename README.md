@@ -49,11 +49,11 @@ Anything that cannot be exposed is listed with the reason; `-strict` turns that 
 | Target | Status |
 |---|---|
 | `linux/amd64` | Tested on Python 3.12 – 3.15 and free-threaded 3.15 |
-| `windows/amd64` | Tested on Python 3.13 under Wine, not yet on real Windows |
-| `linux/arm64` | Tested on Python 3.12, 3.14, 3.15 and free-threaded 3.15 in an emulated machine, not yet on real hardware |
-| `darwin/arm64` | Tested on Python 3.14 on macOS 27 |
-| `darwin/amd64` | Tested on Python 3.14 on macOS 27 under Rosetta, not yet on a real Intel Mac |
-| `windows/arm64` | Builds; **not yet run** |
+| `windows/amd64` | Tested on Python 3.12, 3.14 and free-threaded 3.15 on Windows Server 2025 |
+| `linux/arm64` | Tested on Python 3.12, 3.14 and free-threaded 3.15; on 3.15 only in an emulated machine |
+| `darwin/arm64` | Tested on Python 3.12, 3.14 and free-threaded 3.15 on macOS 26, and on 3.14 on macOS 27 |
+| `darwin/amd64` | Tested on Python 3.12, 3.14 and free-threaded 3.15 on macOS 26 on an Intel Mac, and on 3.14 on macOS 27 under Rosetta |
+| `windows/arm64` | Tested on Python 3.12, 3.14 and free-threaded 3.15 on Windows 11 |
 | `linux/amd64/musl`, `linux/arm64/musl` | **Does not work**: musl refuses to load the module (tested on Alpine 3.25). Building it is an error without `-experimental`. On Alpine, use a glibc-based image such as `python:3.14-slim` instead |
 
 ## How Go looks from Python

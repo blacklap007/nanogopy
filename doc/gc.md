@@ -161,6 +161,7 @@ Results:
 |---|---|
 | Linux amd64: 3.12, 3.13, 3.14 and 3.15 | All scenarios pass |
 | Linux amd64: free-threaded 3.15 | All pass; `graphs` uses graphs without cycles there, and `finalizers` has no garbage to finalize |
+| Windows, macOS and Linux arm64, on GitHub Actions: 3.12, 3.14 and free-threaded 3.15; Windows and macOS on both amd64 and arm64 | All pass, with 5 seconds per scenario |
 | Windows amd64: Python 3.13 under Wine | All pass; `frequent` and `scale` not run |
 | Linux arm64, emulated: 3.14, 3.15 and free-threaded 3.15 | `churn`, `graphs`, `releases`, `exits` and a shortened `coroutines` pass on 3.14; `finalizers` on 3.15; `graphs`, `releases` and `coroutines` on free-threaded 3.15. Others not run |
 | Debug builds of Python 3.12, 3.14 and 3.15, with Go's `clobberfree` | `churn`, `frequent`, `graphs` and `finalizers` pass (before the timer in section 5 was added) |

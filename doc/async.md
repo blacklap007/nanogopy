@@ -134,6 +134,6 @@ held by Go, so a cycle through a stored callback and its loop can be freed. A ru
 
 ## 8. Test results
 
-`tests/test_async.py` passes on Linux amd64 and on emulated Linux arm64, with Python 3.12, 3.14, 3.15 and free-threaded 3.15 (amd64 also 3.13).
-It passes on Windows with Python 3.13 under Wine, but only the asyncio part ran there. uvloop was tested on Linux amd64 with Python 3.14 only.
+`tests/test_async.py` passes on Linux, macOS and Windows, each on amd64 and arm64, with Python 3.12, 3.14 and free-threaded 3.15.
+On Linux amd64 it also passes with 3.13 and 3.15. The tests for trio and uvloop run where these can be installed; there is no uvloop for Windows.
 The torture scenario `coroutines` is described in [gc.md](gc.md).

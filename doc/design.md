@@ -279,15 +279,15 @@ replacement for it, also not in 3.15. This is why the GIL build is the default. 
 
 ## 12. Evidence, risks and test plan
 
-### Verified (Go 1.27.1, zig 0.17.1, Linux amd64 host)
+### Verified (Go 1.27.1, on GitHub Actions 1.27.5; zig 0.17.1)
 
 | Claim | Result |
 |---|---|
 | One binary runs on every Python version | Same test suite passes on 3.12, 3.13, 3.14, 3.15 and free-threaded 3.15, `linux/amd64` |
-| Windows works | Same suite passes on `windows/amd64`, Python 3.13 under Wine; the fork and signal tests do not apply there |
-| Linux on ARM64 works | Same suite passes on `linux/arm64`, Python 3.12, 3.14, 3.15 and free-threaded 3.15, on Ubuntu 24.04 in a QEMU virtual machine |
-| macOS on ARM64 works | Same suite passes on `darwin/arm64`, Python 3.14 on macOS 27, for modules built with the local C compiler and for wheels built with zig on the Mac; the stress tests pass too |
-| macOS on Intel works | Same suite and stress tests pass on `darwin/amd64`, Python 3.14 on macOS 27 under Rosetta, for wheels cross-compiled with zig on an ARM64 Mac |
+| Windows works | Same suite and the stress tests pass on `windows/amd64` (Windows Server 2025) and `windows/arm64` (Windows 11), Python 3.12, 3.14 and free-threaded 3.15, for wheels built with zig there; also on `windows/amd64` with Python 3.13 under Wine, cross-compiled on Linux. The fork and signal tests do not apply there |
+| Linux on ARM64 works | Same suite and the stress tests pass on `linux/arm64`, Python 3.12, 3.14 and free-threaded 3.15, on Ubuntu 24.04 on real hardware; on 3.15 the suite passes in a QEMU virtual machine |
+| macOS on ARM64 works | Same suite and the stress tests pass on `darwin/arm64`, Python 3.12, 3.14 and free-threaded 3.15 on macOS 26, and 3.14 on macOS 27, for wheels built with zig on the Mac; except on free-threaded 3.15, the suite also passes for modules built with the local C compiler |
+| macOS on Intel works | The same as on ARM64 passes on `darwin/amd64` on an Intel Mac with macOS 26; wheels cross-compiled on an ARM64 Mac pass on Python 3.14 on macOS 27 under Rosetta |
 | Free-threaded 3.14 is refused cleanly | `ImportError` with an explanation |
 | No leaks | Live Go objects return to the starting count after 200 rounds of mixed use |
 | Cross-compilation from one host | All 8 targets build without target Python, headers or SDK, including `net/http` on macOS |
@@ -300,7 +300,7 @@ replacement for it, also not in 3.15. This is why the GIL build is the default. 
 
 | Gap | Consequence |
 |---|---|
-| `windows/arm64` binaries have never been run; `windows/amd64` has not run on real Windows, nor `linux/arm64` and `darwin/amd64` on real hardware | `windows/arm64` links and exports the right entry points; treat it as unproven until tested |
+| Python 3.13 and 3.15 with the GIL were tested only on `linux/amd64`, except 3.13 under Wine and 3.15 on emulated `linux/arm64` | None expected, since all versions use the same binary |
 | No comparison with gopy | The README gives absolute numbers only |
 
 ### Tests
@@ -310,7 +310,8 @@ replacement for it, also not in 3.15. This is why the GIL build is the default. 
 3. Leak, multi-thread, fork and Ctrl-C tests.
 4. A torture suite for references between the two heaps; see [gc.md](gc.md).
 5. A suite for awaiting in both directions, with asyncio, uvloop and trio; see [async.md](async.md). Set `NANOGOPY_SLOW=10` to relax its time limits on emulators.
-6. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows. `linux/arm64` was tested by copying the wheels into an ARM64 virtual machine. Both musl targets fail to load.
+6. Suites 2 to 5 on GitHub Actions, on the six platforms that work; see `.github/workflows/test.yml`. Each builds its own wheels with zig.
+7. Cross-built wheels under emulation, through `NANOGOPY_PYTHONS`. Done for Windows. `linux/arm64` was tested by copying the wheels into an ARM64 virtual machine. Both musl targets fail to load.
 
 ## 13. Decisions
 
