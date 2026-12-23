@@ -117,6 +117,10 @@ func Build(opts Options, t Target) (*Artifact, error) {
 		env = append(env, "CGO_CFLAGS="+strings.TrimSpace(os.Getenv("CGO_CFLAGS")+" -O2 -g0"),
 			// zig ignores -s if -g follows, and would add paths of this computer.
 			"CGO_LDFLAGS="+strings.TrimSpace(os.Getenv("CGO_LDFLAGS")+" -O2 -g0"))
+	} else if t.OS == "windows" && os.Getenv("CGO_LDFLAGS") == "" {
+		// With Go's default, -O2 -g, clang makes Microsoft's linker add the path of
+		// a debug file in a temporary directory. For that, -g0 is as bad as -g.
+		env = append(env, "CGO_LDFLAGS=-O2")
 	}
 	opts.Env = env
 	m, err := bind.Load(opts.Options)
