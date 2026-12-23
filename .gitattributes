@@ -1,0 +1,3 @@
+# The runtime's C and Python sources become part of every module, so they must
+# be the same on every computer. Git for Windows would change the line endings.
+* text=auto eol=lf

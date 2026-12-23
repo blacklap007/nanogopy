@@ -1,0 +1,87 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # on Windows too
+
+jobs:
+  go:
+    name: Go checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod # the oldest version that is supported
+      - name: Format
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then echo "Run gofmt on:"; echo "$files"; exit 1; fi
+      - run: go vet ./...
+      - run: go test -race ./internal/bind ./internal/build ./internal/rt ./py
+
+  python:
+    name: ${{ matrix.target }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false # one platform says nothing about the others
+      matrix:
+        target: [linux/amd64, linux/arm64, windows/amd64, windows/arm64, darwin/amd64, darwin/arm64]
+        python: ["3.12", "3.14", "3.15t"] # t: free-threaded
+        include:
+          - { target: linux/amd64, runner: ubuntu-24.04 }
+          - { target: linux/arm64, runner: ubuntu-24.04-arm }
+          - { target: windows/amd64, runner: windows-2025 }
+          - { target: windows/arm64, runner: windows-11-arm }
+          - { target: darwin/amd64, runner: macos-26-intel }
+          - { target: darwin/arm64, runner: macos-26 }
+          - { target: linux/amd64, runner: ubuntu-24.04, python: "3.13" }
+          - { target: linux/amd64, runner: ubuntu-24.04, python: "3.15" }
+    env:
+      NANOGOPY_SLOW: 3 # longer time limits, because these machines are shared
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install zig, trio and uvloop
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PYTHON" -VV
+          "$PYTHON" -m pip install ziglang==0.17.1
+          for p in trio uvloop; do # without them, their tests are skipped
+            "$PYTHON" -m pip install --only-binary :all: "$p" || echo "::notice::$p is not available here"
+          done
+      - name: Test modules built with the local C compiler
+        if: runner.os != 'Windows' && !endsWith(matrix.python, 't') # which needs the other kind of wheel
+        run: go test -count=1 -timeout 20m -v -run 'TestPython|TestLayout' ./internal/e2e
+      - name: Test wheels built with zig
+        env:
+          NANOGOPY_ZIG: ${{ steps.python.outputs.python-path }} -m ziglang
+          NANOGOPY_PYTHONS: ${{ matrix.target }}${{ endsWith(matrix.python, 't') && '+t' || '' }} = ${{ steps.python.outputs.python-path }}
+          NANOGOPY_TORTURE: 5
+        run: go test -count=1 -timeout 40m -v ./internal/e2e
